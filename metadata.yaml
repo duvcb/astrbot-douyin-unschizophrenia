@@ -13,7 +13,9 @@ desc: |
   - 自动瘦身：每天凌晨 4:30 把较早的抖音材料压成「一句概括 + 热评」，
     历史里的图片路径换成占位符。
   - 内置抖音桥：Playwright 驱动抖音网页版，插件自带、首次启动自动部署，
-    不需要装任何外部服务。
+    桥本身不需要任何外部服务。
+  - 注意：look 模式（直接发图）请务必搭配 AstrNa 插件的「优化图片上下文」
+    一起用，否则对话上下文会迅速膨胀（详见 README）。
 version: 1.2.0
 author: duvcb
 repo: https://github.com/duvcb/astrbot-douyin-unschizophrenia
