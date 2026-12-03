@@ -132,11 +132,17 @@ def _plugin_model_cfg(key: str) -> dict:
     }
 
 
+# 本地补丁(releasefix_20261204)：调试日志挪到插件数据目录（安全审查要求：
+# 持久化文件不得写进插件安装目录）。
+_VLOG_DIR = os.path.join(DATA, "plugin_data", "astrbot_plugin_douyin_control")
+
+
 def _vision_debug(msg: str) -> None:
     """把取配置的过程记一行，出问题时能直接看是哪一步没拿到。"""
     try:
         line = "%s %s\n" % (time.strftime("%m-%d %H:%M:%S"), msg)
-        with open(os.path.join(HERE, "vision_debug.log"), "a", encoding="utf-8") as f:
+        os.makedirs(_VLOG_DIR, exist_ok=True)
+        with open(os.path.join(_VLOG_DIR, "vision_debug.log"), "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:
         pass

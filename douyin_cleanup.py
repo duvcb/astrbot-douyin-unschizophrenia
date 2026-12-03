@@ -24,12 +24,9 @@ import re
 import time
 from datetime import datetime, timedelta
 
-try:
-    from astrbot.api import logger
-except Exception:  # 允许脱离 AstrBot 单独跑测试
-    import logging
-
-    logger = logging.getLogger("douyin-cleanup")
+# 安全审查要求（2026-12-04）：logger 必须且只能从 astrbot.api 导入，
+# 不再用 try/except 回退到 Python 内置 logging。
+from astrbot.api import logger
 
 THINK_TYPE = "think"
 

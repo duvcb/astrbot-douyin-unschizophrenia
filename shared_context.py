@@ -20,12 +20,9 @@ import json
 import os
 import re
 
-try:  # 允许脱离 AstrBot 单独跑测试
-    from astrbot.api import logger
-except Exception:  # pragma: no cover
-    import logging
-
-    logger = logging.getLogger("douyin-shared-context")
+# 安全审查要求（2026-12-04）：logger 必须且只能从 astrbot.api 导入，
+# 不再用 try/except 回退到 Python 内置 logging。
+from astrbot.api import logger
 
 QQ_PLATFORM = "aiocqhttp"
 TAG = "【QQ】"
