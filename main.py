@@ -1,0 +1,2111 @@
+"""抖音自主行为控制插件。
+
+只负责三件事：
+1. 保存你在 WebUI 里设置的参数（20+ 项，全中文）
+2. 维护当日用量账本（条数、分享、点赞、token）
+3. 提供闸门判断（能不能刷 / 能不能分享 / 能不能点赞）
+
+不含刷视频实现；抖音桥服务建好后调用本插件暴露的判断即可。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+from datetime import datetime
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event.filter import PermissionType
+from astrbot.api.star import Context, Star, register
+from astrbot.core.star.star_tools import StarTools
+
+# 同目录公共函数（main 与 adapter 各自加载，只能靠路径导入）
+# 本地补丁(sysmod_20261203)：普通 import 的模块会留在 sys.modules 缓存里，
+# 插件重载不清缓存——改版后 import 到旧对象，报 ImportError。改用 importlib
+# 按路径加载 + 唯一模块名（与下方 adapter 的加载方式同一套）。
+import importlib.util as _ilu_s
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_sp_s = os.path.join(_HERE, "douyin_control_shared.py")
+_spec_s = _ilu_s.spec_from_file_location("douyin_control_shared_main", _sp_s)
+_mod_s = _ilu_s.module_from_spec(_spec_s)
+_spec_s.loader.exec_module(_mod_s)
+_likes_num = _mod_s.likes_num
+_norm_view = _mod_s.norm_view
+
+
+_ADAPTER_MODULE = None
+
+# 加载同目录的平台适配器：插件加载时注册 douyin 平台（合并后不再需要独立插件）
+try:
+    import importlib.util as _ilu
+    import os as _os
+
+    _ap = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "adapter.py")
+    if _os.path.isfile(_ap):
+        _spec = _ilu.spec_from_file_location(
+            "astrbot_plugin_douyin_control_adapter", _ap
+        )
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _ADAPTER_MODULE = _mod
+        logger.info("[douyin] 平台适配器子模块已加载")
+except Exception as _e:
+    logger.warning("[douyin] 平台适配器加载失败：%s", _e)
+
+# 加载同目录的共享上下文子模块（QQ 打标 + QQ/抖音共用一份对话）
+_SC_MODULE = None
+try:
+    import importlib.util as _ilu2
+
+    _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared_context.py")
+    if os.path.isfile(_sp):
+        _spec2 = _ilu2.spec_from_file_location(
+            "astrbot_plugin_douyin_control_sharedctx", _sp
+        )
+        _m2 = _ilu2.module_from_spec(_spec2)
+        _spec2.loader.exec_module(_m2)
+        _SC_MODULE = _m2
+        logger.info("[douyin] 共享上下文子模块已加载")
+except Exception as _e2:
+    logger.warning("[douyin] 共享上下文子模块加载失败：%s", _e2)
+
+# 加载同目录的历史清理子模块（压缩抖音材料 / 清图片路径）
+_CL_MODULE = None
+try:
+    _sp3 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "douyin_cleanup.py")
+    if os.path.isfile(_sp3):
+        _spec3 = _ilu2.spec_from_file_location(
+            "astrbot_plugin_douyin_control_cleanup", _sp3
+        )
+        _m3 = _ilu2.module_from_spec(_spec3)
+        _spec3.loader.exec_module(_m3)
+        _CL_MODULE = _m3
+        logger.info("[douyin] 历史清理子模块已加载")
+except Exception as _e3:
+    logger.warning("[douyin] 历史清理子模块加载失败：%s", _e3)
+
+_VV_MT = {"mtime": 0.0}
+
+PLUGIN_NAME = "astrbot_plugin_douyin_control"
+VERSION = "1.1.0"
+
+DEFAULTS = {
+    "comment_share_enabled": True,
+    "daily_max_videos": 50,
+    "daily_sessions": 5,
+    "session_gap_minutes": 60,
+    "active_hours": ["00:00", "24:00"],
+    "peak_avoid": True,
+    "peak_windows": ["09:00-12:00", "14:00-18:00"],
+    "weekend_all_day": True,
+    "browse_material_timeout": 90,
+    "vision_prompt": '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n上限300字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么',
+    "daily_max_shares": 10,
+    "share_target_name": "",
+    "dm_allow_list": [],
+    "dm_reply_enabled": True,
+    "like_on_share": True,
+    "like_per_day": 0,
+    "bridge_url": "http://127.0.0.1:9003",
+    "auto_browse_enabled": False,
+    "shared_context_enabled": True,
+    "shared_qq_tag": True,
+    "shared_qq_umo": "",
+    "vision_primary_model": "opencode_go/deepseek-v4.1-flash",
+    "vision_fallback_model": "opencode_go/glm-5.3-flash",
+    "view_mode": "look",
+    "cleanup_enabled": True,
+    "cleanup_run_at": "04:30",
+    "cleanup_keep_materials": 3,
+    "cleanup_summarize": True,
+    "cleanup_summary_max_chars": 40,
+    "cleanup_summary_keep_hot": 2,
+    "cleanup_max_summaries": 15,
+    "cleanup_summary_timeout": 30,
+    "cleanup_summary_budget": 300,
+    "cleanup_dry_run": False,
+    "cleanup_skip_minutes": 10,
+    "cleanup_image_placeholder": "[图片]",
+    "comments_fetch_count": 20,
+    "comments_hot_count": 5,
+    "stt_model": "",
+    "bridge_autostart": True,
+    "bridge_headless": False,
+    "bridge_workdir": "",
+}
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _parse_hhmm(text: str) -> int | None:
+    """'09:30' -> 570（分钟）。'24:00' -> 1440。"""
+    try:
+        h, m = str(text).strip().split(":")
+        minutes = int(h) * 60 + int(m)
+        return max(0, min(minutes, 24 * 60))
+    except Exception:
+        return None
+
+
+@register(PLUGIN_NAME, "local", "抖音自主行为控制：上限、白名单、时段", VERSION, "")
+class DouyinControl(Star):
+    def __init__(self, context: Context, config: dict | None = None):
+        super().__init__(context)
+        self.context = context
+        self.config = config if isinstance(config, dict) else {}
+        self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        os.makedirs(self.data_dir, exist_ok=True)
+        self._ledger_path = os.path.join(self.data_dir, "ledger.json")
+        self._sched_task = None
+        # 共享上下文（打标 + QQ/抖音共用对话）子模块实例
+        self.shared = _SC_MODULE.SharedContext(self) if _SC_MODULE is not None else None
+        # 本地补丁(autopatch_20261203)：核心 share430 补丁就绪才允许合并，boot 时再校准
+        self._merge_core_ready = True
+        # 本地补丁(dycleanup_20261204)：每天清理抖音材料 / 图片路径的子模块
+        self._cleanup = _CL_MODULE.DouyinCleanup(self) if _CL_MODULE is not None else None
+        logger.info("[douyin] 控制插件已加载，账本：%s", self._ledger_path)
+
+    # ---------------- 后台任务 ----------------
+
+    def _ensure_tasks(self):
+        """在主事件循环里确保三个后台任务都活着。"""
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        started = False
+        # 私信收发已交给平台适配器，这里不再起旧的轮询任务
+        if self._sched_task is None or self._sched_task.done():
+            self._sched_task = loop.create_task(self._schedule_loop())
+            started = True
+        if getattr(self, "_super_task", None) is None or self._super_task.done():
+            self._super_task = loop.create_task(self._supervise())
+            started = True
+        if started:
+            logger.info("[douyin] 后台任务已在主循环启动")
+
+    @filter.on_plugin_loaded()
+    async def _boot_tasks(self, metadata=None, **kwargs):
+        try:
+            self._ensure_tasks()
+        except Exception as e:
+            logger.warning("[douyin] 启动后台任务失败：%s", e)
+        # 本地补丁(autopatch_20261203)：合并上下文依赖核心 share430 补丁。
+        # 没打就自动打（写进文件，进程里还是旧代码，需重启 AstrBot 生效）；
+        # 打不上（版本漂移）就禁用合并，见 README。
+        try:
+            import importlib.util as _ilu_c
+
+            _sp_c = os.path.join(_HERE, "core_patch.py")
+            _spec_c = _ilu_c.spec_from_file_location("douyin_core_patch_main", _sp_c)
+            _mod_c = _ilu_c.module_from_spec(_spec_c)
+            _spec_c.loader.exec_module(_mod_c)
+            r = _mod_c.ensure()
+            if r["installed_before"]:
+                self._merge_core_ready = True
+            elif r["applied"] and not r["failed"]:
+                self._merge_core_ready = False
+                logger.warning(
+                    "[douyin] 已自动打 AstrBot 核心补丁(share430)：%s；重启 AstrBot 后合并上下文生效",
+                    ",".join(r["applied"]),
+                )
+            else:
+                self._merge_core_ready = False
+                logger.warning(
+                    "[douyin] 核心补丁打不上（%s），合并上下文已禁用；AstrBot 版本可能不匹配，见 README",
+                    r["failed"] or r["status"],
+                )
+        except Exception as e:
+            logger.warning("[douyin] 核心补丁流程出错（不影响其他功能）：%s", e)
+            self._merge_core_ready = True
+        # 共享上下文：插件加载时校准一次（工作模式会自己跳过）
+        if self.shared is not None:
+            try:
+                await self.shared.boot()
+            except Exception as e:
+                logger.warning("[douyin] 共享上下文启动失败：%s", e)
+        # 本地补丁(dycleanup_20261204)：每天定时清理抖音材料与图片路径
+        if self._cleanup is not None:
+            try:
+                self._cleanup.start()
+            except Exception as e:
+                logger.warning("[douyin] 历史清理启动失败：%s", e)
+        # 平台补建挪到 on_astrbot_loaded：那时 AstrBot 已经把平台加载完，
+        # 检查 platform_insts 才准。放在这里会抢跑，导致同一个平台被创建两次。
+
+    async def _ensure_platform(self):
+        """平台初始化可能早于插件加载，导致 douyin 实例没被创建；这里补建一次。"""
+        pm = getattr(self.context, "platform_manager", None)
+        if pm is None:
+            return
+        for inst in getattr(pm, "platform_insts", []):
+            try:
+                if inst.meta().name == "douyin":
+                    return
+            except Exception:
+                continue
+        cfg_path = os.path.join(
+            os.path.dirname(os.path.dirname(self.data_dir)), "cmd_config.json"
+        )
+        try:
+            with open(cfg_path, encoding="utf-8-sig") as f:
+                conf = json.load(f)
+        except Exception as e:
+            logger.warning("[douyin] 读平台配置失败：%s", e)
+            return
+        entry = None
+        for x in conf.get("platform", []):
+            if x.get("type") == "douyin":
+                entry = x
+                break
+        if not entry:
+            logger.warning("[douyin] 配置里没有 douyin 平台条目")
+            return
+        await pm.load_platform(entry)
+        try:
+            for inst in getattr(pm, "platform_insts", []):
+                try:
+                    if inst.meta().name == "douyin" and not getattr(inst, "_birth", None):
+                        inst._birth = "backfill"
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        logger.info("[douyin] 平台实例已补建（已标记来源=backfill）")
+
+    async def _supervise(self):
+        """盯着调度任务，死了就重启（插件加载后任务可能静默退出）。"""
+        import asyncio
+
+        while True:
+            await asyncio.sleep(60)
+            try:
+                s = self._sched_task
+                if s is None or s.done():
+                    logger.warning("[douyin] 调度任务已停止，正在重启")
+                    self._sched_task = asyncio.create_task(self._schedule_loop())
+            except Exception as e:
+                logger.warning("[douyin] 守护任务出错：%s", e)
+            # 本地补丁(bridgebundle_20261203)：内置桥守护——健康检查失败且过了
+            # 冷却就拉起 bridgepkg 版；外部桥活着时这里永远"在线"，不会重复拉起。
+            # 本地补丁(healthguard_20261203)：桥是单线程的，刷视频/抓图文时 /health
+            # 可能被卡住几秒——单次超时经常是假警报，连续两次（间隔≥60 秒）才动手。
+            try:
+                if (
+                    self.cfg_bool("bridge_autostart")
+                    and time.time() - getattr(self, "_bridge_spawn_ts", 0) > 120
+                ):
+                    if not await self._bridge_alive():
+                        # 本地补丁(healthfix2_20261203)：60 秒一查，"上次失败也发生在
+                        # 约 60 秒内"= 连续两次，才动手；单次超时当假警报。
+                        last_fail = getattr(self, "_bridge_fail_ts", 0)
+                        now = time.time()
+                        if last_fail and now - last_fail <= 90:
+                            self._bridge_fail_ts = 0
+                            self._bridge_spawn_ts = now
+                            logger.warning("[douyin] 桥连续两次不在线，拉起内置桥…")
+                            await self._spawn_bundled_bridge()
+                        else:
+                            self._bridge_fail_ts = now
+                    else:
+                        self._bridge_fail_ts = 0
+            except Exception as e:
+                logger.warning("[douyin] 桥守护出错：%s", e)
+
+    # ---------------- 与 AstrBot 用量统计对齐 ----------------
+
+    def _stats_db_path(self) -> str:
+        return os.path.join(
+            os.path.dirname(os.path.dirname(self.data_dir)), "data_v4.db"
+        )
+
+    def _platform_tokens(self) -> dict:
+        """读 AstrBot 的 provider_stats，统计最近 24 小时的用量（created_at 是 UTC）。"""
+        import datetime as _dt
+        import sqlite3
+
+        import time as _time
+
+        cached = getattr(self, "_token_cache", None)
+        if cached and _time.time() - cached[0] < 60:
+            return cached[1]
+
+        out = {"douyin": 0, "qq": 0, "calls": 0}
+        path = self._stats_db_path()
+        if not os.path.exists(path):
+            return out
+        # provider_stats.created_at 是 UTC；按滚动 24 小时统计（不再按自然日清零）
+        since = (_dt.datetime.utcnow() - _dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+            try:
+                rows = con.execute(
+                    "select umo, sum(token_input_other)+sum(token_input_cached)+sum(token_output) "
+                    "from provider_stats where created_at >= ? group by umo",
+                    (since,),
+                ).fetchall()
+            finally:
+                con.close()
+            for umo, total in rows:
+                total = int(total or 0)
+                out["calls"] += 1
+                if str(umo).startswith("douyin:"):
+                    out["douyin"] += total
+                else:
+                    out["qq"] += total
+        except Exception as e:
+            logger.info("[douyin] 读用量统计失败：%s", e)
+        self._token_cache = (_time.time(), out)
+        return out
+    # ---------------- 配置 ----------------
+    def cfg(self, key: str):
+        value = self.config.get(key, DEFAULTS.get(key))
+        if value is None:
+            return DEFAULTS.get(key)
+        return value
+
+    def cfg_int(self, key: str) -> int:
+        try:
+            return int(self.cfg(key))
+        except Exception:
+            return int(DEFAULTS[key])
+
+    def cfg_bool(self, key: str) -> bool:
+        value = self.cfg(key)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "开")
+        return bool(value)
+
+    def cfg_list(self, key: str) -> list:
+        value = self.cfg(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str):
+            return [x.strip() for x in value.replace("，", ",").split(",") if x.strip()]
+        return list(DEFAULTS.get(key) or [])
+
+    # ---------------- 账本 ----------------
+
+    def _blank_ledger(self) -> dict:
+        return {
+            "date": _today(),
+            "browse": {"videos": 0},
+            "user": {"videos": 0},
+            "dm": {"turns": 0},
+            "share": {"count": 0},
+            "like": {"count": 0},
+            "last_session_ts": 0,
+            "sessions_today": 0,
+            "plan": [],
+            "plan_date": "",
+            "shares": [],
+        }
+
+    def load_ledger(self) -> dict:
+        ledger = self._blank_ledger()
+        try:
+            if os.path.isfile(self._ledger_path):
+                with open(self._ledger_path, encoding="utf-8") as f:
+                    saved = json.load(f)
+                if saved.get("date") == _today():
+                    ledger.update(saved)
+                else:
+                    # 隔日归零，只保留 last_session_ts 之类无意义，直接重开
+                    logger.info("[douyin] 跨天，账本归零")
+        except Exception as e:
+            logger.warning("[douyin] 读取账本失败：%s", e)
+        return ledger
+
+    def save_ledger(self, ledger: dict) -> None:
+        try:
+            tmp = self._ledger_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(ledger, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self._ledger_path)
+        except Exception as e:
+            logger.warning("[douyin] 写账本失败：%s", e)
+
+    def record(self, kind: str, amount: int = 1) -> dict:
+        """记录一次动作。kind: browse（自主刷）/ user（你发来的）/ dm / share / like。"""
+        ledger = self.load_ledger()
+        if kind == "browse":
+            ledger["browse"]["videos"] += amount
+            ledger["last_session_ts"] = int(time.time())
+        elif kind == "user":
+            ledger["user"]["videos"] += amount
+        elif kind == "dm":
+            ledger["dm"]["turns"] += amount
+        elif kind == "share":
+            ledger["share"]["count"] += amount
+        elif kind == "like":
+            ledger["like"]["count"] += amount
+        self.save_ledger(ledger)
+        return ledger
+
+    # ---------------- 时段判断 ----------------
+
+    def in_active_hours(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now()
+        hours = self.cfg_list("active_hours")
+        if len(hours) < 2:
+            return True
+        start = _parse_hhmm(hours[0])
+        end = _parse_hhmm(hours[1])
+        if start is None or end is None:
+            return True
+        cur = now.hour * 60 + now.minute
+        if start <= end:
+            return start <= cur < end
+        # 跨零点，例如 22:00 - 06:00
+        return cur >= start or cur < end
+
+    def in_peak(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now()
+        if not self.cfg_bool("peak_avoid"):
+            return False
+        if now.weekday() >= 5 and self.cfg_bool("weekend_all_day"):
+            return False
+        cur = now.hour * 60 + now.minute
+        for item in self.cfg_list("peak_windows"):
+            text = str(item).strip()
+            if "-" not in text:
+                continue
+            left, right = text.split("-", 1)
+            start = _parse_hhmm(left)
+            end = _parse_hhmm(right)
+            if start is None or end is None:
+                continue
+            if start <= end and start <= cur < end:
+                return True
+            if start > end and (cur >= start or cur < end):
+                return True
+        return False
+
+    # ---------------- 闸门 ----------------
+
+    def can_browse(self, now: datetime | None = None, manual: bool = False) -> tuple[bool, str]:
+        # 你亲口让她刷：高峰、时段、间隔、条数都不拦，只如实记账
+        if manual:
+            return True, "ok"
+
+        now = now or datetime.now()
+        limit = self.cfg_int("daily_max_videos")
+        if limit <= 0:
+            return False, "每天最多刷几条=0，自主刷已关闭"
+
+        ledger = self.load_ledger()
+        if ledger["browse"]["videos"] >= limit:
+            return False, f"今日已刷 {ledger['browse']['videos']}/{limit} 条，达上限"
+
+        if not self.in_active_hours(now):
+            return False, "当前不在活动时段"
+
+        if self.in_peak(now):
+            return False, "当前是 DeepSeek 高峰时段，避峰中"
+
+        gap = self.cfg_int("session_gap_minutes") * 60
+        last = int(ledger.get("last_session_ts") or 0)
+        if gap > 0 and last and (time.time() - last) < gap:
+            left = int((gap - (time.time() - last)) // 60) + 1
+            return False, f"距上次会话不足 {self.cfg_int('session_gap_minutes')} 分钟，还需等约 {left} 分钟"
+
+        return True, "ok"
+
+    def _scheduler_recently_fired(self, window_min: int = 20) -> bool:
+        """定时任务（增强计划任务）最近有没有触发过；有就让它在前面。"""
+        try:
+            import json as _json
+            import time as _t
+
+            from astrbot.core.star.star_tools import StarTools
+
+            base = str(StarTools.get_data_dir("astrbot_plugin_enhanced_scheduler"))
+            path = os.path.join(base, "run_logs.json")
+            if not os.path.exists(path):
+                return False
+            data = _json.load(open(path, encoding="utf-8"))
+            rows = data if isinstance(data, list) else (data.get("logs") or [])
+            now = _t.time()
+            for r in rows[-20:]:
+                ts = float((r or {}).get("time") or 0)
+                if ts and now - ts < window_min * 60:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def can_share(self, manual: bool = False) -> tuple[bool, str]:
+        """额度门卫。本地补丁(sharetgt_20261203)：share_targets 退役，
+        名单校验并给 douyin_user_id（面板⑧ 你的抖音号）——填了它就是填了转发给谁。"""
+        limit = self.cfg_int("daily_max_shares")
+        if limit <= 0 and not manual:
+            return False, "每天最多分享几条=0，主动分享已关闭"
+
+        ledger = self.load_ledger()
+        if ledger["share"]["count"] >= limit and not manual:
+            return False, f"今日已分享 {ledger['share']['count']}/{limit} 条，达上限"
+
+        if not str(self.cfg("douyin_user_id") or "").strip():
+            return False, "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）"
+
+        return True, "ok"
+
+    def can_like(self) -> tuple[bool, str]:
+        if not self.cfg_bool("like_on_share"):
+            return False, "分享时顺便点赞=关"
+        # 本地补丁(likebind_20261203)：点赞与转发绑定——不再单独配条数，
+        # 没单独配（=0）就跟随每天分享次数。
+        limit = self.cfg_int("like_per_day")
+        if limit <= 0:
+            limit = self.cfg_int("daily_max_shares")
+            if limit <= 0:
+                return False, "分享次数为 0，点赞也一起停了"
+        ledger = self.load_ledger()
+        if ledger["like"]["count"] >= limit:
+            return False, f"今日已点赞 {ledger['like']['count']}/{limit} 次，达上限"
+        return True, "ok"
+
+    # ---------------- 状态文本 ----------------
+
+    def _token_align_text(self) -> str:
+        s = self._platform_tokens()
+        total = s["douyin"] + s["qq"]
+        return (
+            f"token（AstrBot 近 24 小时）：抖音 {s['douyin']:,}，"
+            f"QQ {s['qq']:,}，合计 {total:,}"
+        )
+
+    def status_text(self) -> str:
+        ledger = self.load_ledger()
+        lines = [
+            "【抖音自主行为 · 今日状态】",
+            f"自主刷：{ledger['browse']['videos']}/{self.cfg_int('daily_max_videos')} 条",
+            f"你发来的：{ledger.get('user', {}).get('videos', 0)} 条（不占自主刷额度）",
+            f"分享：{ledger['share']['count']}/{self.cfg_int('daily_max_shares')} 条",
+            f"点赞：{ledger['like']['count']}/{self.cfg_int('like_per_day') or self.cfg_int('daily_max_shares')} 次（随转发）",
+            f"今日计划还剩：{len(ledger.get('plan') or [])} 次自主刷",
+            self._token_align_text(),
+            f"高峰时段：{'是，暂停中' if self.in_peak() else '否'}",
+            f"活动时段：{'是' if self.in_active_hours() else '否'}",
+        ]
+        ok, reason = self.can_browse()
+        lines.append(f"现在能不能刷：{'能' if ok else '不能 —— ' + reason}")
+        return "\n".join(lines)
+
+    # ---------------- 指令 ----------------
+
+    @filter.command("抖音查私信")
+    async def cmd_dm_check(self, event: AstrMessageEvent):
+        """手动查一次私信，用于排查（轮询本身由平台适配器负责）。"""
+        name = str(self.cfg("share_target_name") or "").strip()
+        lines = [f"目标会话：{name}"]
+        try:
+            data = await self._bridge_get(f"/dm/latest?name={urllib.parse.quote(name)}")
+            latest = str(data.get("text") or "")
+            lines.append(f"会话预览：{data.get('preview','')}")
+            lines.append(f"最新一条：{latest[:40]}")
+        except Exception as e:
+            lines.append(f"读取失败：{e}")
+        yield event.plain_result("\n".join(lines))
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("抖音刷一次")
+    async def cmd_browse_once(self, event: AstrMessageEvent):
+        """手动立刻跑一次自主刷（用于验证）。"""
+        # 本地补丁(manual_nogate_20261129)：你亲口说「刷一次」就不拦，
+        # 条数、时段、避峰、间隔全部放行，只如实记账（和她自己调的规则一致）。
+        ok, reason = self.can_browse(manual=True)
+        if not ok:
+            yield event.plain_result(f"现在不能刷：{reason}")
+            return
+        yield event.plain_result("开始刷了，大概需要 1-2 分钟…")
+        try:
+            await self._browse_session()
+        except Exception as e:
+            yield event.plain_result(f"刷失败了：{e}")
+            return
+        ledger = self.load_ledger()
+        yield event.plain_result(
+            f"刷完了。今日累计：{ledger['browse']['videos']} 条，"
+            f"转发 {ledger['share']['count']} 次，点赞 {ledger['like']['count']} 次"
+        )
+
+    @filter.command("抖音状态")
+    async def cmd_status(self, event: AstrMessageEvent):
+        yield event.plain_result(self.status_text())
+
+    @filter.command("抖音重置")
+    async def cmd_reset(self, event: AstrMessageEvent):
+        self.save_ledger(self._blank_ledger())
+        yield event.plain_result("今日账本已清零（条数、分享、点赞、token 全部归零）。")
+
+    # ---------------- 标题 → modal_id ----------------
+
+    def _feed_cache_file(self):
+        from pathlib import Path
+
+        return Path(self.data_dir) / "feed_cache.json"
+
+    def _load_feed_cache(self) -> list:
+        try:
+            data = json.loads(self._feed_cache_file().read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _cache_feed(self, items) -> None:
+        if not items:
+            return
+        try:
+            old = self._load_feed_cache()
+            seen = {self._norm_title(x.get("title")) for x in old}
+            fresh = [
+                x
+                for x in items
+                if x.get("modal_id") and self._norm_title(x.get("title")) not in seen
+            ]
+            merged = (fresh + old)[:200]
+            self._feed_cache_file().write_text(
+                json.dumps(merged, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as e:
+            logger.info("[douyin] 写推荐流缓存失败：%s", e)
+
+    @staticmethod
+    def _norm_title(s) -> str:
+        return "".join(str(s or "").split())
+
+    def _match_modal_id(self, items, title) -> str:
+        target = self._norm_title(title)
+        if not target:
+            return ""
+        items = items or []
+        for it in items:
+            if self._norm_title(it.get("title")) == target:
+                return str(it.get("modal_id") or "")
+        for it in items:
+            t = self._norm_title(it.get("title"))
+            if not t:
+                continue
+            # 本地补丁(share_fuzzy_guard_20261129)：包含匹配加两道闸，
+            # 防止「短标题恰好是别人标题的一部分」而拿到错的作品 id。
+            if target in t or t in target:
+                short, long_ = (target, t) if len(target) <= len(t) else (t, target)
+                if len(short) >= 8 and len(short) >= 0.45 * len(long_):
+                    return str(it.get("modal_id") or "")
+        return ""
+
+    async def _modal_id_for_title(self, title: str, scan: int = 10) -> str:
+        """按标题找 modal_id：本地缓存 → 桥的 /video_id。查不到就返回空，不再刷推荐流。"""
+        mid = self._match_modal_id(self._load_feed_cache(), title)
+        if mid:
+            return mid
+        try:
+            data = await self._bridge_get(
+                f"/video_id?title={urllib.parse.quote(str(title or ''))}"
+            )
+            mid = str(data.get("modal_id") or "")
+            if mid:
+                return mid
+        except Exception as e:
+            logger.info("[douyin] /video_id 不可用（%s）", e)
+        # 以前这里会兜底刷一次推荐流（/feed）。但 feed() 一旦发现页面停在
+        # 视频浮层上就会整页回首页，等于把正在看的东西炸掉。
+        # 缓存和桥上的 /video_id 都没命中，就当作找不到，交给调用方提示。
+        logger.info("[douyin] 按标题没找到 modal_id：%s", str(title or "")[:40])
+        return ""
+
+    # ---------------- 抖音桥工具 ----------------
+
+    def _bridge_url(self) -> str:
+        return str(self.cfg("bridge_url") or "http://127.0.0.1:9003").rstrip("/")
+
+    # ---------------- 内置桥（bridgepkg 收编版） ----------------
+
+    def _bridge_port(self) -> int:
+        from urllib.parse import urlparse
+
+        u = urlparse(self._bridge_url())
+        return u.port or 9003
+
+    def _bridge_workdir(self) -> str:
+        """优先级：面板配置（兼容老用户）→ 状态文件（bridge_workdir.txt）→ 默认。
+
+        本地补丁(panelslim_20261203)：面板不再显示该项，但工作目录是登录态的命根子，
+        迁到插件自己的状态文件里，不随 AstrBot 的 schema 修剪丢失。
+        """
+        v = str(self.cfg("bridge_workdir") or "").strip()
+        if v:
+            return v
+        try:
+            with open(
+                os.path.join(self.data_dir, "bridge_workdir.txt"), encoding="utf-8"
+            ) as f:
+                v = f.read().strip()
+            if v:
+                return v
+        except Exception:
+            pass
+        return os.path.join(self.data_dir, "bridge")
+
+    def _bridge_env(self) -> dict:
+        env = dict(os.environ)
+        env["BRIDGE_PORT"] = str(self._bridge_port())
+        env["BRIDGE_WORKDIR"] = self._bridge_workdir()
+        env["BRIDGE_PEER"] = str(self.cfg("share_target_name") or "")
+        env["BRIDGE_HEADLESS"] = "1" if self.cfg_bool("bridge_headless") else ""
+        env["PYTHONIOENCODING"] = "utf-8"
+        # 本地补丁(envfix_20261203)：pythonw 起桥用的是裸 python（无窗口版），
+        # playwright/Pillow 装在实例 venv 的 site-packages 里；核心进程能 import
+        # 是因为启动器注入了进程级 PYTHONPATH——换环境继承不到，显式补上。
+        try:
+            instance = os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.dirname(self.data_dir)))
+            )
+            venv_sp = os.path.join(instance, "venv", "Lib", "site-packages")
+            if os.path.isdir(venv_sp):
+                old = env.get("PYTHONPATH") or ""
+                if venv_sp not in old:
+                    env["PYTHONPATH"] = venv_sp + (os.pathsep + old if old else "")
+        except Exception:
+            pass
+        return env
+
+    async def _bridge_alive(self) -> bool:
+        import anyio
+        import urllib.request
+
+        def call():
+            with urllib.request.urlopen(self._bridge_url() + "/health", timeout=3) as r:
+                return r.status == 200
+
+        try:
+            return await anyio.to_thread.run_sync(call)
+        except Exception:
+            return False
+
+    async def _spawn_bundled_bridge(self) -> None:
+        """拉起收编版桥（bridgepkg/service.py）：独立进程，与 AstrBot 解耦。
+
+        本地补丁(bridgebundle_20261203)：桥不在线时由守护循环调用；
+        外部桥活着时永远走不到这里。首次部署会先补装 playwright 的 Chromium。
+        """
+        import anyio
+        import subprocess
+
+        pkg = os.path.join(_HERE, "bridgepkg")
+        base = self._bridge_workdir()
+        os.makedirs(os.path.join(base, "logs"), exist_ok=True)
+        marker = os.path.join(base, ".pw_ok")
+        if not os.path.exists(marker):
+            logger.info("[douyin] 首次拉起内置桥：检查/安装 playwright Chromium（可能要几分钟）")
+
+            def _install():
+                subprocess.run(
+                    [sys.executable, "-m", "playwright", "install", "chromium"],
+                    timeout=3600,
+                    capture_output=True,
+                )
+
+            await anyio.to_thread.run_sync(_install)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("ok\n")
+        logf = open(os.path.join(base, "logs", "spawn.log"), "ab")
+
+        def _spawn():
+            flags = 0
+            if sys.platform == "win32":
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：AstrBot 退出桥不陪葬
+                flags = 0x00000008 | 0x00000200
+            # 本地补丁(taskbarhide_20261203)：用无窗口的 pythonw 起桥——
+            # python.exe 的控制台窗口偶尔会在任务栏留一坨
+            py = sys.executable
+            pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
+            if os.path.isfile(pyw):
+                py = pyw
+            subprocess.Popen(
+                [py, os.path.join(pkg, "service.py")],
+                cwd=pkg,
+                env=self._bridge_env(),
+                stdout=logf,
+                stderr=logf,
+                creationflags=flags,
+                close_fds=True,
+            )
+
+        await anyio.to_thread.run_sync(_spawn)
+        logger.info(
+            "[douyin] 内置桥已拉起：端口 %s，工作目录 %s（浏览器起来约需十几秒）",
+            self._bridge_port(),
+            base,
+        )
+
+    async def _bridge_login_start(self) -> str:
+        """拉起扫码登录窗口（不阻塞）；登录态落在 _bridge_workdir/profile。"""
+        import anyio
+        import subprocess
+
+        pkg = os.path.join(_HERE, "bridgepkg")
+        base = self._bridge_workdir()
+        os.makedirs(os.path.join(base, "logs"), exist_ok=True)
+        logf = open(os.path.join(base, "logs", "login_spawn.log"), "ab")
+
+        def _spawn():
+            flags = 0
+            if sys.platform == "win32":
+                flags = 0x00000008 | 0x00000200
+            # 本地补丁(taskbarhide_20261203)：登录窗口是 Chromium 的，python 用无窗口版
+            py = sys.executable
+            pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
+            if os.path.isfile(pyw):
+                py = pyw
+            subprocess.Popen(
+                [py, os.path.join(pkg, "login.py"), "--wait", "600"],
+                cwd=pkg,
+                env=self._bridge_env(),
+                stdout=logf,
+                stderr=logf,
+                creationflags=flags,
+                close_fds=True,
+            )
+
+        await anyio.to_thread.run_sync(_spawn)
+        return base
+
+    async def _bridge_get(self, path: str, timeout: int = 180) -> dict:
+        import anyio
+        import urllib.request
+
+        def call():
+            req = urllib.request.Request(
+                self._bridge_url() + path,
+                headers={"X-Client": "astrbot-main"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        return await anyio.to_thread.run_sync(call)
+
+    async def _bridge_post(self, path: str, payload: dict, timeout: int = 180) -> dict:
+        import anyio
+        import urllib.request
+
+        def call():
+            req = urllib.request.Request(
+                self._bridge_url() + path,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Client": "astrbot-main"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                try:
+                    detail = json.loads(e.read().decode("utf-8")).get("error", "")
+                except Exception:
+                    detail = ""
+                raise RuntimeError(detail or f"HTTP {e.code}")
+
+        return await anyio.to_thread.run_sync(call)
+
+    @filter.llm_tool(name="douyin_browse")
+    async def tool_browse(self, event: AstrMessageEvent, count: int = 5):
+        """刷抖音推荐流，返回若干条视频的标题、作者、点赞数和时长。
+
+        Args:
+            count(number): 这次要看多少条，默认 5，最多 20
+        """
+        count = max(1, min(int(count or 5), 20))
+        ok, reason = self.can_browse(manual=True)
+        if not ok:
+            return f"现在不能刷：{reason}"
+        try:
+            data = await self._bridge_get(f"/feed?n={count}")
+        except Exception as e:
+            return f"抖音桥连不上：{e}（先确认 9003 端口的服务在跑）"
+
+        items = data.get("items") or []
+        if not items:
+            return "这次没刷到内容（可能是登录掉了或页面结构变了）。"
+
+        # 本地补丁(manual_nofee_20261129)：她只是拉清单看看，不算「看过」，
+        # 既不扣当日额度，也不推进 40 分钟间隔（真正看完由 _browse_session 记账）。
+        logger.info("[douyin] 手动刷清单 %d 条（不计额度）", len(items))
+        self._cache_feed(items)
+        lines = ["刷到这些："]
+        for i, it in enumerate(items, 1):
+            lines.append(f"{i}. {str(it.get('title',''))[:70]}（{it.get('likes','')} 赞）")
+        return "\n".join(lines)
+
+    # 本地补丁(browse_now_20261129)：让她自己能主动触发一轮完整的自主刷。
+    @filter.llm_tool(name="douyin_browse_now")
+    async def tool_browse_now(self, event: AstrMessageEvent):
+        """立刻让「自主刷」跑一轮：看几条视频、自己决定转不转，1-2 分钟完成。
+
+        后台跑，材料会投到抖音会话里（她在那儿看、在那儿回）。不用等结果。
+        """
+        ok, reason = self.can_browse(manual=True)
+        if not ok:
+            return f"现在不能刷：{reason}"
+        task = getattr(self, "_manual_browse_task", None)
+        if task is not None and not task.done():
+            return "已经有一轮在刷了，等它跑完再说。"
+
+        import asyncio as _aio
+
+        async def _run():
+            try:
+                await self._browse_session()
+                logger.info("[douyin] 她触发的自主刷跑完了")
+            except Exception as e:
+                logger.warning("[douyin] 她触发的自主刷失败：%s", e)
+
+        self._manual_browse_task = _aio.create_task(_run())
+        # 本地补丁(browse_now_quiet_20261129)：插件不往对话里塞通知，只说给模型听
+        return "已经在后台开刷了，大概 1-2 分钟；材料会投到抖音会话里。"
+
+    @filter.llm_tool(name="douyin_dm_read")
+    async def tool_dm_read(self, event: AstrMessageEvent, name: str = "", limit: int = 10):
+        """读取抖音私信：不填会话名则列会话，填了就返回该会话最近的消息。
+
+        Args:
+            name(string): 会话名，例如联系人昵称；留空表示只列会话
+            limit(number): 最多返回多少条消息，默认 10
+        """
+        try:
+            if not name:
+                data = await self._bridge_get("/dm/list")
+                items = data.get("items") or []
+                if not items:
+                    return "私信列表是空的，或者面板没打开。"
+                return "会话列表：\n" + "\n".join(
+                    f"- {x.get('name','')}：{x.get('preview','')}" for x in items
+                )
+            data = await self._bridge_get(
+                f"/dm/read?name={urllib.parse.quote(name)}&limit={max(1, min(int(limit or 10), 30))}"
+            )
+        except Exception as e:
+            return f"读私信失败：{e}"
+
+        items = data.get("items") or []
+        if not items:
+            return f"「{name}」这个会话没有读到消息。"
+        self.record("dm", 1)
+        lines = [f"「{name}」最近的消息（按时间顺序）："]
+        for m in items:
+            who = "我" if m.get("isMine") else "对方"
+            lines.append(f"{who}：{m.get('text','')}")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="douyin_dm_send")
+    async def tool_dm_send(self, event: AstrMessageEvent, name: str, text: str):
+        """给抖音某个会话发一条私信。
+
+        Args:
+            name(string): 会话名，例如联系人昵称
+            text(string): 要发送的内容
+        """
+        if not self.cfg_bool("dm_reply_enabled"):
+            return "私信自动回复已关闭，没发。"
+        # 如果传的是抖音号，换成界面上的昵称
+        if name.strip().isdigit():
+            name = str(self.cfg("share_target_name") or name)
+        allow = [str(x) for x in self.cfg_list("dm_allow_list")]
+        if allow and not any(a in name for a in allow):
+            return f"「{name}」不在允许回复的名单里，没发。"
+        try:
+            data = await self._bridge_post("/dm/send", {"name": name, "text": text})
+        except Exception as e:
+            return f"发送失败：{e}"
+        return "发出去了。" if data.get("ok") else "发送没成功，检查一下会话名或登录态。"
+
+    @filter.llm_tool(name="douyin_like")
+    async def tool_like(self, event: AstrMessageEvent, title: str):
+        """给刚才刷到的某条视频点赞（标题用 douyin_browse 返回的原文）。
+
+        Args:
+            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+        """
+        ok, reason = self.can_like()
+        if not ok:
+            return f"不能点赞：{reason}"
+        try:
+            data = await self._bridge_post("/like", {"title": title})
+        except Exception as e:
+            return f"点赞失败：{e}"
+        if data.get("liked"):
+            self.record("like", 1)
+            return f"赞了：{data.get('title','')[:40]}（{data.get('before')} → {data.get('after')}）"
+        return f"点了，但数字没变（可能是万级显示看不出）：{data.get('title','')[:40]}"
+
+    @filter.llm_tool(name="douyin_comments")
+    async def tool_comments(self, event: AstrMessageEvent, title: str, count: int = 8):
+        """看某条视频的热门评论，判断它到底好不好笑、有没有信息量。
+
+        Args:
+            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            count(number): 看几条，默认 8
+        """
+        try:
+            data = await self._bridge_post(
+                "/comments", {"title": title, "n": max(1, min(int(count or 8), 50))}
+            )
+        except Exception as e:
+            return f"看评论失败：{e}"
+        items = data.get("items") or []
+        if not items:
+            return "没抓到评论（可能是新视频还没人评论）。"
+        lines = [f"「{title[:30]}」的热评："]
+        for i, c in enumerate(items, 1):
+            lines.append(
+                f"{i}. {c.get('author','')}（{c.get('likes','')} 赞）：{c.get('text','')}"
+            )
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="douyin_watch")
+    async def tool_watch(self, event: AstrMessageEvent, title: str = "", mode: str = "full"):
+        """真正打开某个视频看画面和字幕，得到画面描述和音轨转写（耗时约 30-90 秒）。
+
+        Args:
+            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            mode(string): full（画面+转写）或 light（只看画面，快）
+        """
+        mid = await self._modal_id_for_title(title)
+        if not mid:
+            return "推荐流里已经没有这条了，先重新刷一次。"
+
+        url = f"https://www.douyin.com/video/{mid}"
+        try:
+            info = await self._watch_url(url)
+        except Exception as e:
+            return f"看视频失败：{e}"
+        return str(info.get("text", ""))[:1500]
+
+    # ---------------- 本地补丁(sharelilnk_20261128) ----------------
+    # QQ 里发来的抖音链接：跟着 view_mode 走。
+    # look/both 时把抽帧拼图压小后作为工具结果的图片返回，core 会缓存并在同一轮塞进
+    # 上下文，模型当轮就能看见，不必等到下一轮。
+    @staticmethod
+    def _tool_result_with_images(text: str, images: list[str]):
+        """把文字 + 图片打成 MCP 工具结果；任何一步失败都退回纯文字。"""
+        try:
+            import base64
+
+            from mcp import types as _mcp_types
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[douyin] 打包图片工具结果失败，退回纯文字：%s", e)
+            return text
+        content = [_mcp_types.TextContent(type="text", text=text)]
+        for path in images:
+            try:
+                with open(path, "rb") as fh:
+                    data = base64.b64encode(fh.read()).decode("ascii")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[douyin] 读拼图失败，跳过：%s（%s）", path, e)
+                continue
+            content.append(
+                _mcp_types.ImageContent(type="image", data=data, mimeType="image/jpeg")
+            )
+        if len(content) == 1:
+            return text
+        return _mcp_types.CallToolResult(content=content)
+
+    def _shrink_sheets(self, paths: list[str]) -> list[str]:
+        """把拼图压到长边 1280 / JPEG q82，落到 data_dir\\tool_sheets\\<日期>\\。
+
+        拼图原图是 1920×1080 的 JPEG（每张 200–400 KB），11 张直接 base64 会到 4 MB+；
+        压小之后每张约 120–180 KB，请求体和 token 都更可控。
+        """
+        if not paths:
+            return []
+        out_dir = os.path.join(self.data_dir, "tool_sheets", time.strftime("%Y%m%d"))
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[douyin] 建拼图缓存目录失败：%s", e)
+            return []
+        shrunk: list[str] = []
+        try:
+            from PIL import Image as _PILImage
+        except Exception:  # noqa: BLE001
+            _PILImage = None
+        for idx, src in enumerate(paths):
+            if not os.path.isfile(src):
+                continue
+            dst = os.path.join(out_dir, "s%02d_%s.jpg" % (idx, time.strftime("%H%M%S")))
+            try:
+                if _PILImage is not None:
+                    with _PILImage.open(src) as im:
+                        im = im.convert("RGB")
+                        im.thumbnail((1280, 1280))
+                        im.save(dst, "JPEG", quality=82, optimize=True)
+                else:
+                    shutil.copy2(src, dst)
+                shrunk.append(dst)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[douyin] 压缩拼图失败，跳过：%s（%s）", src, e)
+        return shrunk
+
+    @filter.llm_tool(name="douyin_see_link")
+    async def tool_see_link(self, event: AstrMessageEvent, url: str):
+        """看用户发来的抖音链接：下载视频、抽帧读画面、转写台词（约 30-90 秒）。
+
+        Args:
+            url(string): 抖音分享链接，例如 https://v.douyin.com/xxxx/
+        """
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if "GroupMessage" in umo:
+            return "群里不看了，抖音链接只在私聊里处理。"
+        url = (url or "").strip()
+        if "douyin.com" not in url:
+            return "这不是抖音链接。"
+        view = _norm_view(self.cfg("view_mode"))
+        want_sheets = view == "look"
+        try:
+            res = await self._watch_url(url, view=view)
+        except Exception as e:
+            return f"看链接失败：{type(e).__name__}: {e}"
+        text = (res.get("text") or "").strip()
+        if not want_sheets:
+            return text[:1200] if text else "链接打开了，但画面和声音都没取到。"
+        sheets = [str(p) for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
+        cap = self.cfg_int("browse_material_max_images")
+        if cap and cap > 0:
+            sheets = sheets[:cap]
+        small = self._shrink_sheets(sheets)
+        said = text[:800]
+        if not small:
+            return (said + "\n（没有抽到能看的画面）") if said else "链接打开了，但画面和声音都没取到。"
+        _is_post = bool((res.get("raw") or {}).get("is_post"))
+        if view == "look":
+            if _is_post:
+                intro = (
+                    "这是他发来的一篇图文作品，配图按 2×2 拼成下面 %d 张宫格图"
+                    "（每张从左到右、从上到下），没有做画面转述。" % len(small)
+                )
+            else:
+                intro = (
+                    "这是他发来的视频，画面按时间顺序切成下面 %d 张拼图"
+                    "（每张从左到右、从上到下），没有做画面转述。" % len(small)
+                )
+        else:
+            intro = (
+                "这是他发来的视频。画面拼图见下面 %d 张（按时间顺序从左到右、从上到下），"
+                "转述与台词见上面。" % len(small)
+            )
+        head = intro + (("\n台词/转写：" + said) if said else "")
+        return self._tool_result_with_images(head, small)
+
+    @filter.llm_tool(name="douyin_share_comment")
+    async def tool_share_comment(self, event: AstrMessageEvent, title: str, author: str = "", text: str = ""):
+        """把某条视频下的一条评论用抖音原生转发功能分享出去（视频 + 评论卡片）。
+
+        Args:
+            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            author(string): 评论作者名，留空则用热评第一条
+            text(string): 评论内容前几个字，用于定位，可留空
+        """
+        if not str(self.cfg("douyin_user_id") or "").strip():
+            return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
+        if not self.cfg_bool("comment_share_enabled"):
+            return "评论转发已在设置里关掉了，只转视频本体就行。"
+        target_name = str(self.cfg("share_target_name") or "").strip() or str(
+            self.cfg("douyin_user_id") or ""
+        ).strip()
+        payload = {
+            "title": title, "target": target_name, "author": author, "text": text,
+        }
+        mid = self._material_mid_for(title)
+        if mid:
+            payload["modal_id"] = mid
+        try:
+            data = await self._bridge_post("/share_comment", payload)
+        except Exception as e:
+            return f"评论转发失败：{e}"
+        if not data.get("ok"):
+            return f"评论转发没成功：{data.get('error') or data}"
+        self.record("share", 1)
+        if not getattr(self, "_material_mode", False):
+            try:
+                self._spawn_remember(
+                    title,
+                    f"转了 {data.get('author','')} 的评论：{str(data.get('text',''))[:200]}",
+                )
+            except Exception:
+                pass
+        self._notify_decision(("comment", title))
+        return f"把 {data.get('author','')} 的评论「{data.get('text','')}」转发给 {targets[0]} 了。"
+
+    @filter.llm_tool(name="douyin_share")
+    async def tool_share(self, event: AstrMessageEvent, title: str):
+        """把刷到的视频用抖音原生转发功能分享给别人（默认转发名单里的第一个）。
+
+        Args:
+            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+        """
+        if not str(self.cfg("douyin_user_id") or "").strip():
+            return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
+        target_name = str(self.cfg("share_target_name") or "").strip() or str(
+            self.cfg("douyin_user_id") or ""
+        ).strip()
+        material_mode = bool(getattr(self, "_material_mode", False))
+        ok, reason_txt = self.can_share(manual=not material_mode)
+        if not ok:
+            return f"不能分享：{reason_txt}"
+        mid = self._material_mid_for(title) if material_mode else ""
+        if not mid:
+            # 本地补丁(share_fuzzy_20261129)
+            # feed_cache 里的 title 是整块卡片文本（@作者 / ·x天前 / 正文 / #话题），
+            # 她传进来的是剥干净的一句，精确比对必然不相等 —— 于是 modal_id 为空，
+            # 桥收到空 id 直接抛 RuntimeError（2026-11-29 12:29:58 那次）。
+            # 改用 _match_modal_id：先精确、再双向包含。
+            try:
+                mid = self._match_modal_id(self._load_feed_cache(), title)
+            except Exception:
+                mid = ""
+        if not mid:
+            return (
+                "没找到这条的作品 id，先不分享了（缓存和桥上都对不上这个标题）。"
+                "如果这条刚刷到，直接说「分享当前这条」更稳。"
+            )
+
+        try:
+            data = await self._bridge_post(
+                "/share", {"target": target_name, "title": title, "modal_id": mid}
+            )
+        except Exception as e:
+            return f"分享失败：{e}"
+
+        if not data.get("ok"):
+            return f"分享没成功（目标：{targets[0]}），可能是分享面板里找不到这个人。"
+
+        # 点赞已经在桥里、在同一个弹窗内完成，这里只记账
+        liked = ""
+        if data.get("liked"):
+            self.record("like", 1)
+            liked = "，顺手点了赞"
+
+        self.record("share", 1)
+        # 报「实际转出去的是什么」时以我们请求的那条为准：
+        # 按 modal_id 直开的情况下，页面里抓来的 desc 常常是上一屏留下的旧内容。
+        actual = str(data.get("wanted") or title or data.get("shared_desc") or "")[:60]
+        # 自主轮次里材料已经发过，不再追加提醒
+        if not material_mode:
+            try:
+                self._spawn_remember(title, actual or "（内容待补）")
+            except Exception:
+                pass
+        self._notify_decision(("video", title))
+        return (
+            f"分享给 {targets[0]} 了{liked}。"
+            f"实际转出去的是：{actual}"
+        )
+
+    # ---------------- 自主开口 ----------------
+
+    async def speak(self, prompt: str) -> str:
+        """让她直接说一句（独立调用，不带聊天历史；人设由会话那边管，这里不注入）。
+
+        本地补丁(nopersona_20261203)：人设面板项、_persona_prompt 和 system_prompt
+        注入都删了——从没有独立人设，读到的永远是空，纯死代码。
+        """
+        provider = self.context.get_using_provider()
+        if not provider:
+            raise RuntimeError("没有可用的对话模型")
+        resp = await provider.text_chat(prompt=prompt)
+        return (getattr(resp, "completion_text", "") or "").strip()
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("抖音说一句")
+    async def cmd_say(self, event: AstrMessageEvent):
+        try:
+            text = await self.speak("用你的语气，随口说一句今天的状态，不超过 30 字。不要解释。")
+        except Exception as e:
+            yield event.plain_result(f"开口失败：{type(e).__name__} {e}")
+            return
+        yield event.plain_result(text or "（没说出话）")
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("抖音扫码登录")
+    async def cmd_bridge_login(self, event: AstrMessageEvent):
+        """桥没有登录态时，拉起扫码窗口（10 分钟内有效）。"""
+        try:
+            h = await self._bridge_get("/health", timeout=5)
+        except Exception:
+            h = {}
+        if h.get("logged_in"):
+            yield event.plain_result("桥已有登录态，不用重新扫码。")
+            return
+        base = await self._bridge_login_start()
+        yield event.plain_result(
+            "登录窗口已打开（普通位置，不在屏幕外）。\n"
+            "请在 10 分钟内用手机抖音扫码确认；完成后发「抖音状态」看登录结果。\n"
+            f"登录态目录：{base}{os.sep}profile"
+        )
+
+    # ---------------- 共享上下文（QQ 打标 + 合并对话） ----------------
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def _shared_tag(self, event: AstrMessageEvent):
+        """给 QQ 侧消息加【QQ】前缀；其它平台原样放行。"""
+        if self.shared is not None:
+            self.shared.tag(event)
+
+    @filter.regex(r"^\s*/?(合并上下文)\s*$")
+    async def cmd_shared_merge(self, event: AstrMessageEvent):
+        event.stop_event()
+        if self.shared is None:
+            yield event.plain_result("共享上下文子模块没加载，先看日志。")
+            return
+        if len(self.shared.umos()) < 2:
+            yield event.plain_result(
+                "还没有可合并的 QQ 会话：先在面板「⑨ 上下文｜要合并的 QQ 会话」里填"
+                "你的 QQ 会话（格式 平台:私聊:对方ID），再发一次 /合并上下文。"
+            )
+            return
+        if self.shared._work_active():
+            yield event.plain_result("现在在工作模式，先 /切日常 再合并，不然会走成半合并的状态。")
+            return
+        self.shared.state["enabled"] = True
+        self.shared._save()
+        n = await self.shared.apply()
+        yield event.plain_result(f"合并好了，{n} 个会话共用同一份上下文。")
+
+    @filter.regex(r"^\s*/?(上下文状态)\s*$")
+    async def cmd_shared_status(self, event: AstrMessageEvent):
+        event.stop_event()
+        if self.shared is None:
+            yield event.plain_result("共享上下文子模块没加载，先看日志。")
+            return
+        yield event.plain_result(await self.shared.status())
+
+    # ---------------- 定时自主刷 ----------------
+
+    @filter.on_astrbot_loaded()
+    async def _start_scheduler(self):
+        import asyncio
+
+        # 这时 AstrBot 的平台加载已经完成，确认没有 douyin 实例才补建（兜底）
+        try:
+            await self._ensure_platform()
+        except Exception as e:
+            logger.warning("[douyin] 确保平台实例失败：%s", e)
+
+        if getattr(self, "_sched_task", None) is None:
+            self._sched_task = asyncio.create_task(self._schedule_loop())
+            logger.info("[douyin] 自主刷调度已启动（%s）",
+                        "开" if self.cfg_bool("auto_browse_enabled") else "关")
+
+    def _plan_times(self) -> list:
+        """今天剩下的刷视频时间点（epoch 秒）。首次调用时按当天随机排好并存进账本。
+
+        本地补丁(replan_20261201)：计划里记下生成时的 daily_sessions / active_hours，
+        对不上就重排——否则当天改了配置，旧计划还照跑（11-30 计划 10 个点、
+        配置已经改成 6，当天还是多排了 4 个）。
+        """
+        import datetime as _dt
+        import random
+
+        today = _dt.date.today().isoformat()
+        ledger = self.load_ledger()
+        plan = ledger.get("plan") or []
+
+        daily_sessions = max(1, self.cfg_int("daily_sessions"))
+        sessions_done = int(ledger.get("sessions_today", 0) or 0)
+        gap = max(1, self.cfg_int("session_gap_minutes")) * 60
+        hours = [str(x) for x in (self.cfg_list("active_hours") or ["00:00", "24:00"])]
+        if len(hours) < 2:
+            hours = ["00:00", "24:00"]
+
+        stored_sessions = ledger.get("plan_sessions")
+        stored_hours = ledger.get("plan_hours")
+        same_day = ledger.get("plan_date") == today
+
+        # ===== PLAN_ONCE_PATCH（2026-11-27）=====
+        # 当天排过就直接返回，哪怕已经空了；否则跑完又排一套，一天排两次表。
+        if same_day and stored_sessions is None and stored_hours is None:
+            # 旧账本还没有签名：沿用当天计划，只补写签名，不重排（避免升级当天乱跳）
+            ledger["plan_sessions"] = daily_sessions
+            ledger["plan_hours"] = hours
+            self.save_ledger(ledger)
+            return [t for t in plan if float(t) > 0]
+        same_shape = (
+            int(stored_sessions or 0) == daily_sessions
+            and [str(x) for x in (stored_hours or [])] == hours
+        )
+        if same_day and same_shape:
+            return [t for t in plan if float(t) > 0]
+
+        # 重新排：在活动时段内随机取 N 个时间点，间隔至少 gap 分钟
+        try:
+            start_h, start_m = [int(x) for x in hours[0].split(":")]
+            end_h, end_m = [int(x) for x in hours[1].split(":")]
+        except Exception:
+            start_h, start_m, end_h, end_m = 0, 0, 24, 0
+        day_start = _dt.datetime.combine(_dt.date.today(), _dt.time(start_h % 24, start_m))
+        end_minutes = (end_h * 60 + end_m) - (start_h * 60 + start_m)
+        span = max(60, end_minutes * 60)
+        day_end = day_start + _dt.timedelta(seconds=span)
+
+        # 本地补丁(replan_20261201)：当天中途重排只排剩下的时间，且只补剩余轮次，
+        # 不补发已经过去的点。
+        remaining = max(0, daily_sessions - sessions_done)
+        pick_start = max(day_start, _dt.datetime.now())
+        picks = []
+        if remaining > 0 and pick_start < day_end:
+            window = (day_end - pick_start).total_seconds()
+            tries = 0
+            while len(picks) < remaining and tries < 500:
+                tries += 1
+                offset = random.randint(0, int(window))
+                ts = (pick_start + _dt.timedelta(seconds=offset)).timestamp()
+                if any(abs(ts - p) < gap for p in picks):
+                    continue
+                picks.append(ts)
+            picks.sort()
+
+        ledger["plan"] = picks
+        ledger["plan_date"] = today
+        ledger["plan_sessions"] = daily_sessions
+        ledger["plan_hours"] = hours
+        self.save_ledger(ledger)
+        shown = ", ".join(
+            _dt.datetime.fromtimestamp(t).strftime("%H:%M") for t in picks
+        ) or "（今日剩余时间/轮次不够，不排）"
+        logger.info("[douyin] 今日自主刷时间表：%s", shown)
+        return picks
+
+    async def _schedule_loop(self):
+        import asyncio
+        import time as _time
+
+        while True:
+            await asyncio.sleep(60)
+            try:
+                if not self.cfg_bool("auto_browse_enabled"):
+                    continue
+                plan = self._plan_times()
+                if not plan:
+                    continue
+                now = _time.time()
+                due = [t for t in plan if t <= now]
+                if not due:
+                    continue
+                ok, reason = self.can_browse()
+                if not ok:
+                    # 本地补丁(replan_20261201)：被挡的到点直接划掉，
+                    # 别每 60 秒重试刷日志（11-30 刷了 502 条）。
+                    logger.info("[douyin] 到点但不能刷：%s，本点跳过", reason)
+                    ledger = self.load_ledger()
+                    ledger["plan"] = [t for t in plan if t > now]
+                    self.save_ledger(ledger)
+                    continue
+                if self._scheduler_recently_fired():
+                    logger.info("[douyin] 定时任务刚发过话，这次自主刷让路（本点跳过）")
+                    ledger = self.load_ledger()
+                    ledger["plan"] = [t for t in plan if t > now]
+                    self.save_ledger(ledger)
+                    continue
+                # 把到点的那次从计划里划掉
+                ledger = self.load_ledger()
+                ledger["plan"] = [t for t in plan if t > now]
+                self.save_ledger(ledger)
+                await self._browse_session()
+            except Exception as e:
+                logger.warning("[douyin] 调度出错：%s", e)
+
+    async def _watch_url(self, url: str, view: str = "describe") -> dict:
+        """下载并理解一条视频（画面 + 音频 + 视觉描述）。
+
+        view: describe=转述成文字（工具调用/补看用）；look=不转述、把抽帧拼图留给她自己看。
+        """
+        import anyio
+
+        def run_watch():
+            import sys as _s
+
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in _s.path:
+                _s.path.insert(0, here)
+            import videovision
+            try:
+                # 本地补丁(vvreload_20261128)：videovision.py 改了之后重载插件也能生效
+                import importlib as _il
+
+                _mt = os.path.getmtime(videovision.__file__)
+                if _VV_MT.get("mtime") != _mt:
+                    videovision = _il.reload(videovision)
+                    _VV_MT["mtime"] = _mt
+            except Exception:
+                pass
+
+            prompt = str(self.cfg("vision_prompt") or "").strip()
+            # 本地补丁(viewmode_20261128)：describe=视觉模型转述；look=不转述、拼图直接进会话
+            _view = _norm_view(view)
+            # 本地补丁(visiongate_20261203)：describe 只是个意愿——没配转述模型
+            # 就自动按 look 走（画面照常进会话），不再报"没有视觉模型 key"。
+            if _view == "describe":
+                try:
+                    if not videovision._describe_ready():
+                        _view = "look"
+                except Exception:
+                    pass
+            want_sheets = _view == "look"
+            sheet_dir = ""
+            if want_sheets:
+                tail = str(url or "").rsplit("/", 1)[-1]
+                slot = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in tail)[:40]
+                sheet_dir = os.path.join(
+                    self.data_dir, "browse_frames", time.strftime("%Y%m%d"), slot or "video"
+                )
+            self._material_sheets = []
+            try:
+                res = videovision.watch(
+                    url,
+                    with_asr=True,
+                    prompt=prompt,
+                    keep_sheets=want_sheets,
+                    sheet_dir=sheet_dir,
+                    describe=(_view != "look"),
+                )
+            except TypeError as _e:
+                # 本地补丁(viewmode_20261128)：重载插件不会重新 import 顶层 videovision 模块，
+                # 内存里还是旧签名时退回旧调用，别让整轮自主刷直接失败。
+                logger.warning(
+                    "[douyin] videovision 还是旧版（%s），本轮按转述模式看；重启 AstrBot 进程后生效", _e
+                )
+                res = videovision.watch(url, with_asr=True, prompt=prompt)
+                want_sheets = False
+            sheets: list[str] = []
+            if want_sheets:
+                sheets = [str(p) for p in (res.get("sheets") or [])]
+                self._material_sheets = sheets
+            # 本地补丁(shareview_20261128)：把拼图路径一并返回，转发补看直接用，不抢实例属性
+            return {"text": videovision.to_text(res), "raw": res, "sheets": sheets}
+
+        return await anyio.to_thread.run_sync(run_watch)
+
+    def _prune_sheet_dirs(self) -> None:
+        """本地补丁(viewmode_20261128)：按 browse_frames_keep_days 清旧抽帧拼图。"""
+        import shutil
+
+        root = os.path.join(self.data_dir, "browse_frames")
+        if not os.path.isdir(root):
+            return
+        keep = self.cfg_int("browse_frames_keep_days")
+        if keep <= 0:
+            try:
+                shutil.rmtree(root, ignore_errors=True)
+            except Exception:
+                pass
+            return
+        cutoff = time.time() - keep * 86400
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            try:
+                if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                    shutil.rmtree(path, ignore_errors=True)
+            except Exception:
+                continue
+
+    async def _browse_session(self):
+        # 本地补丁(browse_now_20261129)：定时表、管理员命令、她自己的工具
+        # 都可能触发，同一时间只允许跑一轮（一轮通常 1-2 分钟）。
+        _now = time.time()
+        _started = float(getattr(self, "_browse_started_at", 0) or 0)
+        if _started and _now - _started < 240:
+            logger.info("[douyin] 上一轮还在跑（%.0f 秒前开始），跳过这次触发", _now - _started)
+            return
+        self._browse_started_at = _now
+        self._prune_sheet_dirs()
+        ledger = self.load_ledger()
+        remain = self.cfg_int("daily_max_videos") - ledger["browse"]["videos"]
+        sessions_total = max(1, self.cfg_int("daily_sessions"))
+        sessions_done = int(ledger.get("sessions_today", 0) or 0)
+        rounds_left = max(1, sessions_total - sessions_done)
+        # 按剩余额度与剩余轮次均分，不再写死每次五条
+        limit = max(1, min(remain, (remain + rounds_left - 1) // rounds_left))
+        if limit <= 0:
+            return
+        data = await self._bridge_get(f"/feed?n={limit}")
+        items = data.get("items") or []
+        if not items:
+            return
+
+        self._cache_feed(items)
+        # 本地补丁(quota_20261128)：抓到多少条不再直接记账，改成真正看完一条记一条
+        ledger = self.load_ledger()
+        ledger["sessions_today"] = int(ledger.get("sessions_today", 0)) + 1
+        self.save_ledger(ledger)
+
+        if not str(self.cfg("douyin_user_id") or "").strip():
+            logger.info("[douyin] 没设置你的抖音号（面板⑧），本轮不刷")
+            return
+        ok, why = self.can_share()
+        if not ok:
+            logger.info("[douyin] 不转发：%s", why)
+            return
+
+        timeout = int(self.cfg("browse_material_timeout") or 120)
+        self._material_mode = True
+        done = 0
+        queue = list(items)
+        seen_titles = {self._norm_title(str(x.get("title") or "")) for x in queue}
+        refill_guard = 0
+        try:
+            while done < limit:
+                if not queue:
+                    refill_guard += 1
+                    if refill_guard > 3:
+                        logger.info("[douyin] 补货 %d 次都没拿到能看的，本轮结束", refill_guard - 1)
+                        break
+                    try:
+                        more = await self._bridge_get(f"/feed?n={limit}")
+                        fresh = []
+                        for x in (more.get("items") or []):
+                            t = self._norm_title(str(x.get("title") or ""))
+                            if t in seen_titles:
+                                continue
+                            seen_titles.add(t)
+                            fresh.append(x)
+                        queue.extend(fresh)
+                        logger.info("[douyin] 补货 %d 条，队列 %d 条", len(fresh), len(queue))
+                    except Exception as e:
+                        logger.info("[douyin] 补货失败：%s", e)
+                        break
+                    if not queue:
+                        logger.info("[douyin] 没有新视频了，本轮结束")
+                        break
+                it = queue.pop(0)
+                title = str(it.get("title") or "")
+                mid = str(it.get("modal_id") or "")
+                if not mid:
+                    continue
+                logger.info("[douyin] 逐条看：%s", title[:40])
+                try:
+                    info = await self._watch_url(
+                        f"https://www.douyin.com/video/{mid}",
+                        view=_norm_view(self.cfg("view_mode")),
+                    )
+                except Exception as e:
+                    logger.info("[douyin] 这条看不了，跳过：%s", e)
+                    continue
+                watched = str(info.get("text") or "")
+                logger.info("[douyin] 看完了：%s", watched[:120].replace("\n", " "))
+
+                comments = []
+                try:
+                    cdata = await self._bridge_get(
+                        f"/comments_by_id?modal_id={urllib.parse.quote(mid)}&n=20"
+                    )
+                    _items = (cdata or {}).get("items") or []
+                    logger.info("[douyin] 评论抓到 %d 条（要 20 条）", len(_items))
+                    comments = sorted(
+                        _items,
+                        key=lambda c: _likes_num((c or {}).get("likes")),
+                        reverse=True,
+                    )[:5]
+                    logger.info("[douyin] 热评取前 %d 条", len(comments))
+                except Exception as e:
+                    logger.info("[douyin] 评论没取到：%s", e)
+
+                # 本地补丁(post_20261128)：图文作品的措辞不一样
+                await self._deliver_material(
+                    title,
+                    mid,
+                    watched,
+                    comments,
+                    is_post=bool((info.get("raw") or {}).get("is_post")),
+                )
+                got = await self._wait_decision(timeout)
+                logger.info("[douyin] 她的决定：%s", (got[0] if got else "没说/超时"))
+                done += 1
+                # 本地补丁(quota_20261128)：成功看完才计入当日额度
+                self.record("browse", 1)
+                refill_guard = 0
+        finally:
+            self._material_mode = False
+            try:
+                await self._bridge_get("/back_feed")
+                logger.info("[douyin] 本轮结束，已退回推荐流")
+            except Exception as e:
+                logger.info("[douyin] 回推荐流失败：%s", e)
+
+        logger.info("[douyin] 本轮逐条看完 %d 条（feed %d 条）", done, len(items))
+
+    # ---------------- 让自主转发进记忆 ----------------
+
+    # ---------------- 逐条流程：材料投递与决策 ----------------
+
+    async def _deliver_material(
+        self,
+        title: str,
+        mid: str,
+        watched: str,
+        comments,
+        is_post: bool = False,
+    ) -> None:
+        """把一条视频的观察材料作为一条消息投给她。不生成任何感想。"""
+        self._material_title = str(title or "")
+        self._material_mid = str(mid or "")
+        # 本地补丁(viewmode_20261128)：look 模式把抽帧拼图一起投进会话
+        view = _norm_view(self.cfg("view_mode"))
+        images = []
+        if view == "look":
+            images = [p for p in (getattr(self, "_material_sheets", []) or []) if os.path.isfile(p)]
+            cap = self.cfg_int("browse_material_max_images")
+            if cap and cap > 0:
+                images = images[:cap]
+        self._material_sheets = []
+        lines = ["【自主观看·插件注入】（你刚刷到一条抖音，看完了）", "标题：" + self._clean_title(title)]
+        if view == "look":
+            if images and is_post:
+                lines.append(
+                    "图文内容：（这轮不转述，直接看下面 %d 张宫格图，配图按 2×2 拼好，"
+                    "每张从左到右、从上到下）" % len(images)
+                )
+            elif images:
+                lines.append("视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，每张按时间顺序从左到右、从上到下）" % len(images))
+            else:
+                lines.append("视频内容：（没拿到画面，也没转述）")
+        else:
+            lines.append("视频内容：" + (watched or "（没拿到）"))
+        hot = [str((c or {}).get("text") or "").strip() for c in (comments or [])]
+        hot = [h for h in hot if h]
+        if hot:
+            lines.append("热评：")
+            for n, h in enumerate(hot[:5], 1):
+                lines.append(f" {n}. {h[:80]}")
+        lines.append("")
+        lines.append("（看完自己决定：")
+        if self.cfg_bool("comment_share_enabled"):
+            lines.append(" 想转 → 先调 douyin_share（或 douyin_share_comment 转某条评论），转完再补一句。")
+        else:
+            lines.append(" 想转 → 先调 douyin_share 转视频本体，转完再补一句（评论转发已在设置里关掉）。")
+        lines.append(" 不想转 → 直接调 no_reply，别发表任何感想。")
+        lines.append(" 只有转发的那次才补话，不转发就别开口。）")
+        note = "\n".join(lines)
+        try:
+            if not await self._inject_douyin_event(note, images=images):
+                logger.warning("[douyin] 没有 douyin 平台实例，材料投不出去")
+                return
+            logger.info("[douyin] 材料已投进会话：%s", title[:30])
+        except Exception as e:
+            logger.warning("[douyin] 投材料失败：%s", e)
+
+    def _material_mid_for(self, title: str) -> str:
+        """她给的是不是当前这条材料的标题；是就返回它的 modal_id。"""
+        mid = str(getattr(self, "_material_mid", "") or "")
+        if not mid:
+            return ""
+        raw = str(getattr(self, "_material_title", "") or "")
+        try:
+            want = self._norm_title(title)
+            for cand in (raw, self._clean_title(raw)):
+                n = self._norm_title(cand)
+                if n and n == want:
+                    return mid
+            # 本地补丁(share_fuzzy_20261129)：她可能只说了正文那一句，
+            # 材料的 title 是整块卡片文本，允许双向包含。
+            for cand in (raw, self._clean_title(raw)):
+                n = self._norm_title(cand)
+                if n and want and (want in n or n in want):
+                    return mid
+        except Exception:
+            return ""
+        return ""
+
+    def _notify_decision(self, payload) -> None:
+        self._decision_payload = payload
+        ev = getattr(self, "_decision_event", None)
+        if ev is not None and not ev.is_set():
+            try:
+                ev.set()
+            except Exception:
+                pass
+
+    async def _wait_decision(self, timeout: int):
+        """等她这一条的决定：调了分享工具、或回了一句话、或超时。"""
+        import asyncio
+
+        self._decision_payload = None
+        ev = asyncio.Event()
+        self._decision_event = ev
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=max(10, timeout))
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            self._decision_event = None
+        return self._decision_payload
+
+    @filter.after_message_sent()
+    async def _on_material_reply(self, event: AstrMessageEvent) -> None:
+        """她在材料之后回了一句话（没调工具）也算决定，别再干等。"""
+        if not getattr(self, "_material_mode", False):
+            return
+        try:
+            if str(event.unified_msg_origin) != self._douyin_umo():
+                return
+        except Exception:
+            return
+        self._notify_decision(("text", ""))
+
+    # 本地补丁(noreply_20261129)：她调 no_reply 就是「这条不转」，
+    # 立刻结束等待，不再白等满 browse_material_timeout。
+    @filter.on_using_llm_tool()
+    async def _on_material_tool(self, event: AstrMessageEvent, tool=None, tool_args=None) -> None:
+        if not getattr(self, "_material_mode", False):
+            return
+        try:
+            name = str(getattr(tool, "name", "") or "")
+            if name.split(".")[-1].strip() != "no_reply":
+                return
+            if str(event.unified_msg_origin) != self._douyin_umo():
+                return
+        except Exception:
+            return
+        logger.info("[douyin] 她调了 no_reply，这条不转，提前收工")
+        self._notify_decision(("no_reply", ""))
+
+    def _douyin_umo(self) -> str:
+        uid = str(self.cfg("douyin_user_id") or "")
+        return f"douyin:FriendMessage:{uid}"
+
+    async def _inject_douyin_event(self, note: str, images=None) -> bool:
+        """把一段文字当作抖音入站消息投进 pipeline，让她的回复走桥发出去。
+
+        返回 False 表示没有可用的 douyin 平台实例。
+        """
+        from astrbot.api.platform import MessageMember
+        from astrbot.core.message.components import Image, Plain
+        from astrbot.core.star.star_tools import StarTools
+
+        # 本地补丁(viewmode_20261128)：look 模式把拼图挂在文字消息后面一起投
+        _msg = [Plain(text=note)]
+        for _p in (images or []):
+            if not os.path.isfile(str(_p)):
+                logger.warning("[douyin] 拼图不存在，跳过：%s", _p)
+                continue
+            try:
+                _msg.append(Image.fromFileSystem(str(_p)))
+            except Exception as _e:
+                logger.warning("[douyin] 拼图挂不上（%s）：%s", os.path.basename(str(_p)), _e)
+        if images and len(_msg) == 1:
+            logger.warning("[douyin] 拼图全挂了，本条退回纯文字")
+        platform, mtype, session_id = self._douyin_umo().split(":", 2)
+        abm = await StarTools.create_message(
+            type=mtype,
+            self_id="",
+            session_id=session_id,
+            sender=MessageMember(user_id=session_id, nickname=""),
+            message=_msg,  # 本地补丁(viewmode_20261128)：文字 + 可选的抽帧拼图
+            message_str=note,
+        )
+        inst = None
+        try:
+            insts = self.context.platform_manager.get_insts()
+            inst = next((p for p in insts if p.meta().name == "douyin"), None)
+        except Exception as e:
+            logger.warning("[douyin] 取平台实例失败：%s", e)
+        if inst is None or _ADAPTER_MODULE is None:
+            return False
+        # 不能只调 StarTools.create_event：它造的是通用事件，回复交给
+        # event.send() 时不会打到桥，会被静默丢掉。这里直接用适配器的事件类，
+        # 和正常私信事件走同一条发送链。
+        ev = _ADAPTER_MODULE.DouyinMessageEvent(
+            message_str=note,
+            message_obj=abm,
+            platform_meta=inst.meta(),
+            session_id=session_id,
+            bridge=getattr(inst, "base", "") or "",
+            target_name=getattr(inst, "target_name", "") or "",
+            platform=inst,
+        )
+        ev.is_wake = True
+        # 本地补丁(inject_wake_20261128)：4.30 的 waking_check 用 event.is_wake 作为初值，
+        # 预置 is_wake=True 会跳过“私聊自动唤醒”分支，is_at_or_wake_command 于是留在 False；
+        # 而 process_stage 只在 is_at_or_wake_command 为真时才调 LLM —— 注入会被静默丢弃。
+        ev.is_at_or_wake_command = True
+        inst.commit_event(ev)
+        return True
+
+    def _spawn_remember(self, title: str, content: str, reason: str = "", comments=None) -> None:
+        """后台补充“这条视频是什么内容”，再写进会话历史。"""
+        import asyncio
+
+        async def run():
+            base = "" if str(content).strip() in ("", "（内容待补）") else str(content)
+            video_text = ""
+            sheets: list[str] = []
+            # 本地补丁(shareview_20261128)：转发的视频也可以选择“自己看”。
+            view = _norm_view(self.cfg("view_mode"))
+            want_sheets = view == "look"
+            mid = await self._modal_id_for_title(title)
+            if mid and (len(base) < 80 or want_sheets):
+                try:
+                    info = await self._watch_url(
+                        f"https://www.douyin.com/video/{mid}", view=view
+                    )
+                    video_text = (info.get("text") or "")[:700]
+                    if want_sheets:
+                        sheets = [
+                            str(p)
+                            for p in (info.get("sheets") or [])
+                            if os.path.isfile(str(p))
+                        ]
+                        cap = self.cfg_int("browse_material_max_images")
+                        if cap and cap > 0:
+                            sheets = sheets[:cap]
+                except Exception as e:
+                    logger.info("[douyin] 补看视频失败：%s", e)
+            # 本地补丁(hot5_20261128)：转发这条路原来一条评论都不抓，跟自主刷对齐成 抓 20 / 取 5
+            if comments is None and mid:
+                try:
+                    _cdata = await self._bridge_get(
+                        f"/comments_by_id?modal_id={urllib.parse.quote(mid)}&n=20"
+                    )
+                    _items = (_cdata or {}).get("items") or []
+                    logger.info("[douyin] 转发补看：评论抓到 %d 条（要 20 条）", len(_items))
+                    comments = sorted(
+                        _items,
+                        key=lambda c: _likes_num((c or {}).get("likes")),
+                        reverse=True,
+                    )[:5]
+                except Exception as e:
+                    logger.info("[douyin] 转发补看：评论没取到：%s", e)
+            parts = [p for p in (base, ("视频内容：" + video_text) if video_text else "") if p]
+            await self._remember_share(
+                title,
+                "\n".join(parts)[:900],
+                reason,
+                comments,
+                images=sheets,
+                look=(view == "look" and bool(sheets)),
+            )
+            # 原来这里会 POST /reload 把页面刷回首页。问题是它同步执行、要 10~20 秒，
+            # 而桥是单线程的——正好把"转发后被唤醒、马上要回消息"的那次 /dm/send 堵在队列里，
+            # 消息延迟二十多秒甚至发不出去。转发现在都按 modal_id 直开作品页，不再需要
+            # "把页面刷干净"，所以这一步直接去掉。
+
+        try:
+            asyncio.get_running_loop().create_task(run())
+        except Exception as e:
+            logger.info("[douyin] 记忆任务未启动：%s", e)
+
+    def _split_note(self, content: str):
+        """把补看结果拆成（画面描述, 台词, 评论列表）。"""
+        desc, asr = "", ""
+        comments: list[str] = []
+        cur = "d"
+        for line in str(content or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("【评论区】"):
+                cur = "c"
+                comments.append(s.split("】", 1)[-1].strip())
+                continue
+            if s.startswith("【画面】"):
+                cur = "d"
+                desc += " " + s.split("】", 1)[-1].strip()
+                continue
+            if s.startswith("【台词】"):
+                cur = "a"
+                asr += " " + s.split("】", 1)[-1].strip()
+                continue
+            if s.startswith("【视频内容】"):
+                cur = "d"
+                desc += " " + s.split("】", 1)[-1].strip()
+                continue
+            if cur == "c" and comments:
+                comments[-1] += " " + s
+            elif cur == "a":
+                asr += " " + s
+            else:
+                desc += " " + s
+        return desc.strip(), asr.strip(), [c.strip() for c in comments if c.strip()]
+
+    def _clean_title(self, title: str) -> str:
+        """去掉标题里混进来的 @作者 和「· x天前」，只留正文那一行。"""
+        lines = [x.strip() for x in str(title or "").splitlines() if x.strip()]
+        body = [x for x in lines if not x.startswith("@") and not x.startswith("·")]
+        pick = body[0] if body else (lines[0] if lines else "")
+        return pick.strip()[:60]
+
+    async def _remember_share(
+        self,
+        title: str,
+        content: str,
+        reason: str = "",
+        comments=None,
+        images=None,
+        look: bool = False,
+    ) -> None:
+        """把“我刚转了这条视频”写进抖音会话历史，给反思一个机会。不发送给你。"""
+        try:
+            note = "（你刚转了条抖音视频。"
+            note += "\n标题：" + self._clean_title(title)
+            desc, asr, note_comments = self._split_note(content)
+            shots = [str(p) for p in (images or []) if os.path.isfile(str(p))]
+            if look and shots:
+                # 本地补丁(shareview_20261128)：look 模式下不转述，让她自己看拼图。
+                note += (
+                    "\n视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，"
+                    "每张按时间顺序从左到右、从上到下）" % len(shots)
+                )
+            else:
+                note += "\n视频内容：" + (desc or "（没拿到）")
+            if asr:
+                note += "\n音频的文字：" + asr
+            hot = [str(x).strip() for x in (comments or []) if str(x).strip()]
+            # 转的那条（自己转的评论）和两条高赞都要留
+            merged = list(note_comments) + [h for h in hot if h not in note_comments]
+            # 本地补丁(hot5_20261128)：热评统一取 5 条
+            for c in merged[:5]:
+                note += "\n热评：" + c
+            if reason:
+                note += "\n我说：" + reason
+            note += "\n（这是你刚转出去的视频，你可以随手补一句，挑一个点说，别把视频和评论都讲一遍。"
+            note += "）"
+            # 不写历史：伪造一条入站消息把模型叫醒，让它当场就这条视频补一句
+            try:
+                if await self._inject_douyin_event(note, images=shots):
+                    logger.info("[douyin] 已把转发提醒投进会话")
+                else:
+                    logger.warning("[douyin] 没找到 douyin 平台实例，提醒没投出去")
+            except Exception as e:
+                logger.warning("[douyin] 投递提醒失败：%s", e)
+            logger.info("[douyin] 已把这次的转发写进会话历史，供反思")
+        except Exception as e:
+            logger.warning("[douyin] 写入记忆失败：%s", e)
+
+    async def terminate(self):
+        # 只取消，不 await：cancelled 的任务在 await 时会抛 CancelledError（BaseException），
+        # 会让插件卸载挂住，WebUI 保存/重载就表现为"网络错误"。
+        for task in (getattr(self, "_sched_task", None), getattr(self, "_super_task", None)):
+            try:
+                if task and not task.done():
+                    task.cancel()
+            except Exception:
+                pass
+        self._sched_task = None
+        # 本地补丁(dycleanup_20261204)：卸载/重载时停掉清理循环
+        if getattr(self, "_cleanup", None) is not None:
+            try:
+                await self._cleanup.stop()
+            except Exception:
+                pass
+
+
+

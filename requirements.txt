@@ -1,0 +1,3 @@
+# AstrBot 会随插件安装这些依赖到运行环境
+playwright>=1.44
+Pillow>=10.0

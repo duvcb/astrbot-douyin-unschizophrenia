@@ -1,0 +1,140 @@
+{
+  "auto_browse_enabled": {
+    "type": "bool",
+    "description": "① 自主刷｜开启定时自主刷",
+    "hint": "开启后会按下面的条数和次数，在允许的时段里自己刷，并主动跟你说一句。",
+    "default": false
+  },
+  "daily_max_videos": {
+    "type": "int",
+    "description": "① 自主刷｜每天最多刷几条",
+    "hint": "硬上限，不是任务量。0 表示不刷。",
+    "default": 50
+  },
+  "daily_sessions": {
+    "type": "int",
+    "description": "① 自主刷｜每天分几次",
+    "hint": "会把每次的条数尽量均分，时间随机分配。",
+    "default": 5
+  },
+  "session_gap_minutes": {
+    "type": "int",
+    "description": "① 自主刷｜两次之间至少隔多少分钟",
+    "hint": "防止连续高频滑动被判定为机器人。",
+    "default": 60
+  },
+  "peak_avoid": {
+    "type": "bool",
+    "description": "① 自主刷｜避开高峰时段",
+    "hint": "DeepSeek 高峰价是空闲价的 2 倍。开启后工作日高峰不刷。",
+    "default": true
+  },
+  "peak_windows": {
+    "type": "list",
+    "description": "① 自主刷｜高峰时段",
+    "hint": "每行一个区间，格式 09:00-12:00，仅工作日生效。",
+    "default": [
+      "09:00-12:00",
+      "14:00-18:00"
+    ]
+  },
+  "weekend_all_day": {
+    "type": "bool",
+    "description": "① 自主刷｜周末全天可刷",
+    "hint": "周末不受高峰限制（DeepSeek 周末全天空闲价）。",
+    "default": true
+  },
+  "share_target_name": {
+    "type": "string",
+    "description": "② 转发｜转发对象的昵称",
+    "hint": "抖音分享面板里显示的名字（例如 Q）。填错了会提示找不到这个人。",
+    "default": ""
+  },
+  "daily_max_shares": {
+    "type": "int",
+    "description": "② 转发｜每天最多转发几条",
+    "hint": "主动转发上限。0 表示不主动分享。",
+    "default": 10
+  },
+  "like_on_share": {
+    "type": "bool",
+    "description": "② 转发｜转发时顺便点赞",
+    "hint": "在同一个视频弹窗里完成：先点赞，再转发。",
+    "default": true
+  },
+  "comment_share_enabled": {
+    "type": "bool",
+    "description": "② 转发｜转发时是否带评论",
+    "default": true
+  },
+  "dm_reply_enabled": {
+    "type": "bool",
+    "description": "③ 私信｜收到私信自动回复",
+    "hint": "总开关。关闭后不发送任何回复。",
+    "default": true
+  },
+  "dm_allow_list": {
+    "type": "list",
+    "description": "③ 私信｜允许她主动发给谁",
+    "hint": "只管「她主动发私信」这条路径（douyin_dm_send 工具，含转发给某人）；收私信固定只收 share_target_name 那一个会话，不受这里控制。填抖音号。",
+    "default": []
+  },
+  "douyin_user_id": {
+    "type": "string",
+    "description": "④ 平台｜你的抖音号",
+    "hint": "抖音私信里对方的 ID，用来区分会话（umo 里的会话 ID）。",
+    "default": ""
+  },
+  "douyin_bot_id": {
+    "type": "string",
+    "description": "④ 平台｜她的抖音号",
+    "hint": "机器人账号的抖音号，一般不用改。",
+    "default": ""
+  },
+  "view_mode": {
+    "type": "string",
+    "description": "⑤ 看视频｜看作品的方式",
+    "hint": "对自主刷、转来的视频、QQ 链接、图文全部生效。describe（推荐）= 视觉模型转述成文字进对话，不发图；look（不推荐） = 抽帧拼图/配图直接发进对话让她自己看，不转述，look模式一定要跟astrna插件的优化图片上下文一起用，否则太占上下文。",
+    "options": [
+      "describe",
+      "look"
+    ],
+    "default": "look"
+  },
+  "comments_fetch_count": {
+    "type": "int",
+    "description": "⑤ 看视频｜抓评论条数",
+    "hint": "收到转来的视频时，后台抓多少条评论（抓完按点赞排序）。上限 100，太大刷得慢。",
+    "default": 20
+  },
+  "comments_hot_count": {
+    "type": "int",
+    "description": "⑤ 看视频｜投给她的热评条数",
+    "hint": "抓到后按点赞排序，只把前 N 条投进对话。0 = 全量投（抓多少投多少，别设太大，会刷屏）。",
+    "default": 5
+  },
+  "stt_model": {
+    "type": "string",
+    "description": "⑤ 看视频｜音频转写模型",
+    "hint": "格式：供应商ID/模型名，例如 openai/whisper-1。走 OpenAI 兼容的 /audio/transcriptions 接口，供应商要在 AstrBot 服务商配置里已填 key。留空 = 自动用 AstrBot 里音频转写类（whisper 类型）的服务商；一个都没有就不转写，画面描述不受影响。",
+    "default": ""
+  },
+  "vision_primary_model": {
+    "type": "string",
+    "description": "⑤ 看视频｜转述首要模型",
+    "hint": "格式：供应商ID/模型名，例如 opencode_go/deepseek-v4.1-flash。key 跟着供应商走，不在这里填。留空 = 不转述（describe 自动按 look 处理，画面照常）。",
+    "default": "opencode_go/deepseek-v4.1-flash"
+  },
+  "vision_fallback_model": {
+    "type": "string",
+    "description": "⑤ 看视频｜转述兜底模型",
+    "hint": "首要模型失败（限流/超时/出空）时用它再试一次。格式同上。留空 = 没有兜底，失败那段就没看成。",
+    "default": "opencode_go/glm-5.3-flash"
+  },
+  "shared_qq_umo": {
+    "type": "string",
+    "description": "⑥ 上下文｜要合并的 QQ 会话",
+    "hint": "格式 平台:私聊:对方ID，例如 aiocqhttp:FriendMessage:123456。抖音那侧自动用本插件的 douyin_user_id。留空 = 不合并，两边各聊各的。",
+    "default": ""
+  }
+}
