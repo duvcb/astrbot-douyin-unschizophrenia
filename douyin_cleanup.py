@@ -34,7 +34,13 @@ except Exception:  # 允许脱离 AstrBot 单独跑测试
 THINK_TYPE = "think"
 
 MATERIAL_MARKS = ("【自主观看·插件注入】", "【自主观看·插件注入·已压缩】", "（你刚刷到一条抖音")
-FWD_MARKS = ("［视频］", "[视频]", "［视频·已压缩］", "[视频·已压缩]")
+FWD_MARKS = (
+    "［视频］", "[视频]", "［视频·已压缩］", "[视频·已压缩]",
+    "［图文］", "[图文]", "［图文·已压缩］", "[图文·已压缩]",
+    # 本地补丁(fmtalign_20261204)：转发卡片头统一成【收到转发】（视频/图文不分）
+    "【收到转发】", "【收到转发·已压缩】",
+)
+_FWD_SUBSTRINGS = ("他转来一条视频", "他转来一篇图文作品", "他转来一条抖音")
 
 
 def _message_text(msg):
@@ -79,37 +85,63 @@ def _is_material(msg):
 
 
 def _is_forwarded_video(msg):
+    """转发的视频/图文卡片（本地补丁(fmtalign_20261204)：新头也认）。"""
     if not isinstance(msg, dict) or msg.get("role") != "user":
         return False
     text = _message_text(msg)
-    return bool(text) and (text.startswith(FWD_MARKS) or "他转来一条视频" in text[:80])
+    if not text:
+        return False
+    if text.startswith(FWD_MARKS):
+        return True
+    head = text[:80]
+    return any(s in head for s in _FWD_SUBSTRINGS)
 
 
-def _parse_forwarded(text):
-    """你转来的视频：保留 分享信息首行 + 标题 + 热评。"""
+def _parse_forwarded(text, summary: str = ""):
+    """你转来的视频/图文：保留 头 + 标题 + 概况 + 热评。
+
+    本地补丁(fmtalign_20261204)：热评同时认平铺（热评：xxx）和编号
+    （热评：\n 1. xxx）两种格式；压缩头统一成【收到转发·已压缩】。
+    本地补丁(cardsum_20261204)：卡片也走概括——summary 非空时插"概况："行。
+    """
     lines = [x.rstrip() for x in str(text).splitlines()]
     head = ""
     title = ""
     hot = []
+    in_hot = False
     for raw in lines:
         s = raw.strip()
         if not s:
+            in_hot = False
             continue
-        if not head and (s.startswith("［视频］") or s.startswith("[视频]") or "他转来一条视频" in s):
+        if not head and (
+            s.startswith(FWD_MARKS)
+            or any(sub in s[:80] for sub in _FWD_SUBSTRINGS)
+        ):
             head = s
             continue
         if s.startswith("标题："):
             title = s
+            in_hot = False
             continue
         if s.startswith("热评："):
-            hot.append(s)
-    if not head:
-        head = "［视频］（你转来的一条视频）"
-    head = head.replace("［视频］", "［视频·已压缩］").replace("[视频]", "[视频·已压缩]", 1)
+            if len(s) > len("热评："):
+                hot.append(s[len("热评："):].strip())  # 旧平铺格式：内容跟在标签后
+            in_hot = True
+            continue
+        if in_hot:
+            m = re.match(r"^\d+\.\s*(.+)$", s)
+            if m:
+                hot.append(m.group(1).strip())
+                continue
+            in_hot = False
+    head = "【收到转发·已压缩】（他转来一条抖音）"
     out = [head]
     if title:
         out.append(title)
-    out.extend(hot[:3])
+    if summary:
+        out.append("概况：" + summary)
+    out.extend("热评：" + h for h in hot[:3])
     return "\n".join(out)
 
 
@@ -159,6 +191,21 @@ def _material_sections(text):
         if s.startswith("【台词】"):
             mode = "speech"
             speech = s[len("【台词】"):].strip()
+            continue
+        # 本地补丁(fmtalign_20261204)：新格式（③）的画面/台词改挂在
+        # "视频内容：" / "音频的文字：" 行下；look 模式的"（这轮不转述…）"
+        # 不是内容，跳过（概括自然为空，压成标题+热评）。
+        if s.startswith("视频内容："):
+            body = s[len("视频内容："):].strip()
+            if body.startswith("（这轮不转述") or body.startswith("（没拿到"):
+                mode = None
+                continue
+            mode = "visual"
+            visual = body
+            continue
+        if s.startswith("音频的文字："):
+            mode = "speech"
+            speech = s[len("音频的文字："):].strip()
             continue
         if s.startswith("热评："):
             mode = "hot"
@@ -233,8 +280,9 @@ async def _compress_materials(
     timeout=30,
     budget=0,
 ):
-    """把较早的自主观看材料压成「一句概括 + 热评」，转来的视频压成「标题 + 热评」。
+    """把较早的自主观看材料压成「一句概括 + 热评」，转来的卡片压成「标题 + 概况 + 热评」。
 
+    本地补丁(cardsum_20261204)：转发卡片同样走概括（预算/上限与材料共享）。
     返回 (压缩条数, 新历史, 概括条数)。
     """
     idxs = [
@@ -251,9 +299,25 @@ async def _compress_materials(
         m = out[i]
         text = _message_text(m)
         if _is_forwarded_video(m):
-            if text.startswith(("［视频·已压缩］", "[视频·已压缩]")):
+            if text.startswith((
+                "［视频·已压缩］", "[视频·已压缩]",
+                "［图文·已压缩］", "[图文·已压缩]",
+                "【收到转发·已压缩】",
+            )):
                 continue
-            out[i] = _replace_message_text(m, _parse_forwarded(text))
+            # 本地补丁(cardsum_20261204)：卡片也走概括（look 模式的卡片没有
+            # 画面/台词内容，概括自然为空）。计入同一个 summarized 计数和预算。
+            summary = ""
+            if summarize and provider is not None:
+                within_limit = max_summaries <= 0 or summarized < max_summaries
+                within_budget = deadline is None or time.monotonic() < deadline
+                if within_limit and within_budget:
+                    summary = await _summarize_material(
+                        provider, text, max_chars=max_chars, timeout=timeout
+                    )
+                    if summary:
+                        summarized += 1
+            out[i] = _replace_message_text(m, _parse_forwarded(text, summary=summary))
             changed += 1
             continue
         if text.startswith("【自主观看·插件注入·已压缩】"):

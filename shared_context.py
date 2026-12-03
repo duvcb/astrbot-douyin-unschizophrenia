@@ -1,14 +1,17 @@
-"""QQ 与抖音共用一份对话上下文：打标 + 合并。
+"""身份统一：抖音侧消息以 QQ 的身份进同一份对话 + 【QQ】打标。
 
 原本是独立的 astrbot_plugin_shared_context（打标逻辑更早来自 astrbot_plugin_platform_tag），
-2026-12-03 并进抖音插件做子模块，面板里只留一个插件。两件事：
+2026-12-03 并进抖音插件做子模块。2026-12-04 起合并方式升级为「身份统一」：
 
-1. 打标：给 QQ 侧消息加【QQ】前缀。两边共用一份历史后，靠它分清哪句来自 QQ。
-2. 合并：把 QQ 与抖音两个 umo 的「当前对话」都指向同一个 conversation id，
-   于是两边说的话写进同一份历史。
+1. 绑定：面板 shared_qq_umo 填一个 QQ 会话 umo（格式 平台:私聊:对方ID），
+   适配器把抖音事件的 unified_msg_origin 直接覆写成它——在 AstrBot 眼里
+   抖音消息生来就是那个 QQ 会话的消息，同一 umo、同一对话，核心的归属
+   校验天然全过，不再需要任何核心补丁或指针切换。
+2. 打标：给 QQ 侧消息加【QQ】前缀；抖音侧消息由适配器预打【抖音】，
+   打标钩子只认 aiocqhttp 平台名，两边不会互相误打。
 
-不注册自己的 Star，由 main.py 实例化后挂钩子；状态存在本插件自己的 plugin_data 里，
-首次运行会从老插件的 state.json 迁入 shared_id，保证历史不丢。
+不注册自己的 Star，由 main.py 实例化后挂钩子；旧 state 文件保留（shared_id
+已无用处），改面板配置即时生效，无需重启。
 """
 
 from __future__ import annotations
@@ -28,11 +31,19 @@ QQ_PLATFORM = "aiocqhttp"
 TAG = "【QQ】"
 # 这些整句命令不能被加前缀，否则命令/工作模式匹配不到
 TAG_SKIP_COMMANDS = {"切工作", "切日常", "当前模式", "工作模式", "日常模式"}
-# 本地补丁(gracefulmerge_20261203)：默认不再兜底到任何具体 QQ 会话；
-# 用户不填 shared_qq_umo 就优雅跳过合并，想合并的在面板里填自己的会话。
-DEFAULT_QQ_UMO = ""
 LEGACY_STATE_PLUGIN = "astrbot_plugin_shared_context"
-WORK_MODE_PLUGIN = "astrbot_plugin_work_mode"
+_VALID_MTYPES = ("FriendMessage", "GroupMessage")
+
+
+def valid_session_str(s: str) -> bool:
+    """身份 umo 必须是 平台:类型:会话 三段，类型取值合法。"""
+    parts = str(s or "").strip().split(":", 2)
+    return (
+        len(parts) == 3
+        and bool(parts[0].strip())
+        and parts[1] in _VALID_MTYPES
+        and bool(parts[2].strip())
+    )
 
 
 class SharedContext:
@@ -61,7 +72,7 @@ class SharedContext:
         return st
 
     def _migrate_legacy(self) -> dict:
-        """从老的独立插件迁一次 state，主要是 shared_id（换 id 等于换一段历史）。"""
+        """从老的独立插件迁一次 state；旧 shared_id 在身份统一模式下已无用处。"""
         try:
             from astrbot.core.star.star_tools import StarTools
 
@@ -96,111 +107,51 @@ class SharedContext:
         return bool(self.state.get("enabled", True))
 
     @property
-    def qq_umo(self) -> str:
+    def bound(self) -> str:
+        """本地补丁(idty_20261204)：抖音侧绑定的身份 umo（原 shared_qq_umo）。"""
         try:
             u = str(self.owner.cfg("shared_qq_umo") or "").strip()
         except Exception:
             u = ""
-        return u or DEFAULT_QQ_UMO
+        return u if valid_session_str(u) else ""
 
     def umos(self) -> list:
-        out = []
-        for u in (self.owner._douyin_umo(), self.qq_umo):
-            u = str(u or "").strip()
-            if u and u not in out:
-                out.append(u)
-        return out
+        b = self.bound
+        return [b] if b else []
 
-    def _cm(self):
-        return getattr(self.owner.context, "conversation_manager", None)
-
-    def _work_active(self) -> bool:
-        """工作模式开着时不要覆盖它，否则会把工作对话顶掉。"""
-        try:
-            from astrbot.core.star.star_tools import StarTools
-
-            path = os.path.join(StarTools.get_data_dir(WORK_MODE_PLUGIN), "state.json")
-            with open(path, encoding="utf-8") as f:
-                return bool(json.load(f).get("work"))
-        except Exception:
-            return False
-
-    # ---------------- 合并 ----------------
-
-    async def _resolve_shared_id(self, cm) -> str:
-        """拿到真正可用的共享对话 id；被删了就新建一个顶上。"""
-        cid = str(self.state.get("shared_id") or "")
-        if not cid:
-            cid = ""
-        if cid:
-            try:
-                if await cm.get_conversation(self.umos()[0], cid) is not None:
-                    return cid
-            except Exception as e:
-                logger.warning("[douyin] 共享上下文：读对话 %s 失败 %s", cid[:8], e)
-                return cid
-        try:
-            new_cid = await cm.new_conversation(self.umos()[0])
-            self.state["shared_id"] = new_cid
-            self._save()
-            logger.warning("[douyin] 共享上下文：共享对话不存在，新建 %s", str(new_cid)[:8])
-            return new_cid
-        except Exception as e:
-            logger.warning("[douyin] 共享上下文：新建对话失败 %s", e)
-            return cid
+    # ---------------- 绑定（原"合并"） ----------------
 
     async def apply(self) -> int:
-        cm = self._cm()
-        if cm is None:
-            return 0
-        # 本地补丁(autopatch_20261203)：核心缺 share430 补丁（未生效/打不上）时
-        # 合并禁用——原版 4.30 三道 umo 校验会让跨平台共用对话每条消息都报错。
-        if not getattr(self.owner, "_merge_core_ready", True):
-            logger.warning(
-                "[douyin] 共享上下文：AstrBot 核心缺 share430 补丁（未生效或打不上），合并禁用；重启 AstrBot 或见 README"
-            )
-            return 0
-        umos = self.umos()
-        if len(umos) < 2:
-            # 本地补丁(gracefulmerge_20261203)：没配 QQ 会话就优雅跳过，不报半合并错误
-            logger.info("[douyin] 共享上下文：未配置要合并的 QQ 会话，跳过合并")
-            return 0
-        cid = await self._resolve_shared_id(cm)
-        done = 0
-        for umo in umos:
-            try:
-                await cm.switch_conversation(umo, cid)
-                done += 1
-            except Exception as e:
-                logger.warning("[douyin] 共享上下文：切换 %s 失败：%s", umo, e)
-        if done != len(umos):
-            logger.error(
-                "[douyin] 共享上下文：只切成 %d/%d，现在是半合并状态，发 /合并上下文 再试",
-                done,
-                len(umos),
+        """本地补丁(idty_20261204)：指针切换已退役。
+
+        身份统一模式下不存在跨 umo：抖音事件生来就带绑定身份，读写的
+        就是那个 umo 名下现有的对话，无需（也不能）再 switch_conversation。
+        保留本函数只为兼容旧调用点，恒返回 0。
+        """
+        if self.bound:
+            logger.info(
+                "[douyin] 共享上下文：身份统一生效（绑定 %s），无需指针切换",
+                self.bound[:40],
             )
         else:
-            logger.info("[douyin] 共享上下文：%d 个会话已指向 %s", done, cid[:8])
-        return done
+            logger.info("[douyin] 共享上下文：未配置绑定身份，抖音侧保持原生 umo")
+        return 0
 
     async def boot(self) -> None:
         if not self.enabled:
             return
-        if self._work_active():
-            logger.info("[douyin] 共享上下文：当前是工作模式，跳过合并")
-            return
         try:
             await self.apply()
         except Exception as e:
-            logger.warning("[douyin] 共享上下文：启动合并失败 %s", e)
+            logger.warning("[douyin] 共享上下文：启动校准失败 %s", e)
 
     # ---------------- 打标 ----------------
 
     def should_tag(self, event) -> bool:
-        # 本地补丁(ctxslim_20261203)：只有真的在合并（配了 QQ 会话）才打标——
-        # 没合并时前缀只是噪音。原来的合并开关/打标开关两个面板项已撤，
-        # 语义合并成一条：配了 QQ 会话 = 合并 + 打标，没配 = 两者都不做。
-        if not self.enabled or len(self.umos()) < 2:
+        # 本地补丁(ctxslim_20261203)：只有配了绑定身份才打标——没绑时前缀只是噪音。
+        # 身份统一后抖音事件报的平台名仍是 douyin（没借 QQ 的 meta），
+        # 所以这里只认 QQ 平台名即可，两边不会互相误打。
+        if not self.enabled or not self.bound:
             return False
         try:
             return str(event.get_platform_name() or "") == QQ_PLATFORM
@@ -230,18 +181,17 @@ class SharedContext:
     # ---------------- 状态 ----------------
 
     async def status(self) -> str:
-        cm = self._cm()
-        shared = str(self.state.get("shared_id") or "")
+        cm = getattr(getattr(self.owner, "context", None), "conversation_manager", None)
+        b = self.bound
         lines = [
-            f"合并开关：{'开' if self.enabled else '关'}",
-            f"共享对话：{shared[:8] if shared else '（还没有）'}",
+            f"模式：身份统一（同一 umo）{'，绑定生效' if b else ''}",
+            f"绑定身份：{b if b else '（未配置，抖音侧保持原生 umo）'}",
+            f"QQ 侧打标：{'开' if (self.enabled and b) else '关'}",
         ]
-        if cm is not None:
-            for umo in self.umos():
-                try:
-                    cid = await cm.get_curr_conversation_id(umo)
-                    mark = "✓ 共享" if shared and str(cid) == shared else "✗ 独立"
-                    lines.append(f"{umo.split(':')[0]}：{str(cid)[:8]} {mark}")
-                except Exception as e:
-                    lines.append(f"{umo.split(':')[0]}：读取失败 {type(e).__name__}")
+        if cm is not None and b:
+            try:
+                cid = await cm.get_curr_conversation_id(b)
+                lines.append(f"当前对话：{str(cid)[:8] if cid else '（还没有）'}（抖音消息会直接进这份）")
+            except Exception as e:
+                lines.append(f"当前对话：读取失败 {type(e).__name__}")
         return "\n".join(lines)

@@ -606,52 +606,145 @@ class DouyinBridge:
         except Exception as e:
             log("链接解析失败:", e)
             return {"url": "", "modal_id": ""}
-    def post_detail(self, modal_id: str) -> dict:
-        """抓图文作品：正文 + 图片地址（视频作品也会返回正文）。"""
-        page = None
+    def page_dump(self, sel: str = "") -> dict:
+        """调试端点：dump 当前页面的图与容器结构（notefixg_20261204）。
+
+        返回：og meta 列表、全部 data-e2e 计数、qualifying img（尺寸+最近
+        3 层祖先）、可选 sel 命中的元素数量。只读，不导航不点击。
+        """
         try:
-            page = self.ctx.new_page()
-            try:
-                self.page.bring_to_front()   # 临时页在后台加载，别把主页面顶掉
-            except Exception:
-                pass
-            page.goto(f"https://www.douyin.com/jingxuan?modal_id={modal_id}",
-                      wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(5000)
-            data = page.evaluate(r"""() => {
-                const meta = document.querySelector('meta[property="og:description"]');
-                let desc = meta ? (meta.content || '') : '';
-                if (!desc) {
-                    const el = document.querySelector('[data-e2e="detail-video-desc"], [class*="video-info-detail"]');
-                    if (el) desc = (el.innerText || '');
+            return self.page.evaluate(
+                r"""(sel) => {
+                    const og = [];
+                    document.querySelectorAll('meta[property^="og:"]').forEach(m => {
+                        og.push(m.getAttribute('property') + ' = ' + (m.content || '').slice(0, 100));
+                    });
+                    const e2e = {};
+                    document.querySelectorAll('[data-e2e]').forEach(el => {
+                        const k = el.getAttribute('data-e2e');
+                        e2e[k] = (e2e[k] || 0) + 1;
+                    });
+                    const anc3 = (el) => {
+                        const out = [];
+                        let p = el.parentElement;
+                        for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+                            let tag = p.tagName;
+                            const e2 = p.getAttribute('data-e2e');
+                            if (e2) tag += '[data-e2e=' + e2 + ']';
+                            let cls = (typeof p.className === 'string' ? p.className : '').trim();
+                            if (cls) tag += ' cls:' + cls.split(/\s+/).slice(0, 3).join(' ');
+                            out.push(tag.slice(0, 120));
+                        }
+                        return out;
+                    };
+                    const imgs = [];
+                    document.querySelectorAll('img').forEach(im => {
+                        const s = im.currentSrc || im.src || '';
+                        if (!/^https?:/.test(s)) return;
+                        const r = im.getBoundingClientRect();
+                        if (r.width < 80) return;
+                        imgs.push({src: s.slice(0, 110), w: Math.round(r.width), h: Math.round(r.height), anc: anc3(im)});
+                    });
+                    let selCount = 0;
+                    try { selCount = document.querySelectorAll(sel).length; } catch (e) { selCount = -1; }
+                    // 描述元素分布（notefixi_20261204）：视频/图文文案可能挂在多层
+                    // swiper 结构里，需要每条的文本、位置、是否在浮页容器内才能选中。
+                    const inModal = (el) => {
+                        const m = document.querySelector('[data-e2e="modal-video-container"]');
+                        return !!(m && m.contains(el));
+                    };
+                    const descs = [];
+                    document.querySelectorAll(
+                        '[data-e2e="video-desc"], [data-e2e="detail-video-desc"], [class*="video-info-detail"]'
+                    ).forEach(el => {
+                        const r = el.getBoundingClientRect();
+                        const anc = [];
+                        let p = el.parentElement;
+                        for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+                            let tag = p.tagName;
+                            const e2 = p.getAttribute('data-e2e');
+                            if (e2) tag += '[data-e2e=' + e2 + ']';
+                            let cls = (typeof p.className === 'string' ? p.className : '').trim();
+                            if (cls) tag += ' cls:' + cls.split(/\s+/).slice(0, 3).join(' ');
+                            anc.push(tag.slice(0, 110));
+                        }
+                        descs.push({
+                            text: (el.innerText || '').slice(0, 90).replace(/\n/g, ' | '),
+                            x: Math.round(r.x), y: Math.round(r.y),
+                            w: Math.round(r.width), h: Math.round(r.height),
+                            modal: inModal(el), anc: anc,
+                        });
+                    });
+                    return {url: (location.href || '').slice(0, 120), og: og, data_e2e: e2e,
+                            imgs: imgs.slice(0, 40), sel_count: selCount, descs: descs};
+                }""",
+                sel or "")
+        except Exception as e:
+            return {"error": str(e)}
+    def post_detail(self, modal_id: str) -> dict:
+        """抓图文作品：正文 + 图片地址（视频作品也会返回正文）。
+
+        本地补丁(notefix_20261204)：完全照 comments_for（看视频那条路）抄——
+        页面不是这个作品就 _open_video_page 直开（同一条路、同一套就绪等待），
+        原地读，不关页、不回推荐流。原来另开临时页：临时页上弹窗不渲染，
+        qualifying 的 img 全是背后精选流的卡片封面，图文的"配图描述"整个是错的。
+        """
+        try:
+            if modal_id and modal_id not in (self.page.url or ""):
+                self._log("post_detail: 当前页不是 %s，先直开作品页" % modal_id)
+                self._open_video_page(modal_id)   # 和看视频同一条路：网址校验+就绪等待
+            data = self.page.evaluate(r"""() => {
+                // 本地补丁(notefixh_20261204)：一切只读浮页容器——外面铺着
+                // 推荐流（tos-cn-p 帧图）、侧栏缩略图、聊天面板的历史分享卡片，
+                // 全页扫描怎么过滤都会混（dump 实锤）。容器：data-e2e=
+                // "modal-video-container"，全页唯一。
+                const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                if (!modal) {
+                    return {desc: "", images: [], hasVideo: false, modal: false};
                 }
-                const imgs = [];
-                document.querySelectorAll('img').forEach(im => {
+                // 浮页是纵向 swiper，容器里同时挂着多篇作品的播放器（dump 实锤：
+                // 上一条滑到视口上方 y=-180，当前条在视口内）。只取视口内的：
+                const inView = (r) => (r.height > 0 && r.bottom > 0 && r.y < innerHeight);
+                let descEl = null;
+                modal.querySelectorAll('[data-e2e="video-desc"]').forEach(el => {
+                    if (descEl) return;
+                    const r = el.getBoundingClientRect();
+                    if (inView(r)) descEl = el;
+                });
+                let desc = "";
+                if (descEl) desc = (descEl.innerText || '');
+                // 同一张图会渲染两份：真实滑块图 + 高斯模糊衬底（同 base id、
+                // 衬底更大）。按 ~ 前的 base id 去重，同 id 保留尺寸较小的一份
+                // （滑块本图），衬底不要。
+                const key = (s) => (s.split('~')[0] || s);
+                const cands = {};
+                modal.querySelectorAll('img').forEach(im => {
                     const s = im.currentSrc || im.src || '';
                     if (!/^https?:/.test(s)) return;
                     if (/avatar|100x100/i.test(s)) return;
                     const r = im.getBoundingClientRect();
                     if (r.width < 200) return;
-                    if (imgs.indexOf(s) < 0) imgs.push(s);
+                    if (!inView(r)) return;   // 滑到视口外的上下条作品的图不要
+                    const k = key(s);
+                    const w = r.width;
+                    if (!cands[k] || w < cands[k].w) cands[k] = {s: s, w: w};
                 });
-                const hasVideo = !!document.querySelector('video');
-                return {desc: (desc || '').trim().slice(0, 2000), images: imgs.slice(0, 9), hasVideo: hasVideo};
+                const imgs = [];
+                for (const k in cands) {
+                    if (imgs.indexOf(cands[k].s) < 0) imgs.push(cands[k].s);
+                }
+                return {
+                    desc: (desc || '').trim().slice(0, 2000),
+                    images: imgs.slice(0, 9),
+                    hasVideo: !!modal.querySelector('video'),
+                    modal: true,
+                };
             }""")
             data["modal_id"] = modal_id
             return data
         except Exception as e:
             log("抓图文失败:", e)
             return {"desc": "", "images": [], "hasVideo": False}
-        finally:
-            try:
-                if page:
-                    page.close()
-            except Exception:
-                pass
-            try:
-                self.page.bring_to_front()   # 别让主页面留在后台，后面还要在它上面滑和点
-            except Exception:
-                pass
     def video_file_by_id(self, modal_id: str, out_path: str) -> dict:
         """用已登录的页面直接取视频文件（直链解析失败时的兜底）。"""
         page = None

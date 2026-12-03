@@ -1,4 +1,4 @@
-﻿name: astrbot_douyin_unschizophrenia
+name: astrbot_douyin_unschizophrenia
 display_name: 刷抖音不精分
 short_desc: 让同一个人格的 bot 自己刷抖音、收发私信、看视频互动——QQ 与抖音共用一份上下文
 desc: |
@@ -16,7 +16,8 @@ desc: |
     桥本身不需要任何外部服务。
   - 注意：look 模式（直接发图）请务必搭配 AstrNa 插件的「优化图片上下文」
     一起用，否则对话上下文会迅速膨胀（详见 README）。
-version: 1.2.1
+version: 1.2.3
+logo: logo.jpg
 author: duvcb
 repo: https://github.com/duvcb/astrbot-douyin-unschizophrenia
 tags:

@@ -846,17 +846,17 @@ def _watch_post(
     except Exception:
         return {}
     desc = str(detail.get("desc") or "").strip()
-    # 本地补丁(post_20261128)：正文里有独立的“图文”一行才是图文作品。
-    # 不能用 hasVideo：精选页背后还挂着视频元素，图文作品也会返回 True。
-    _lines = [x.strip() for x in desc.splitlines()]
-    if "图文" not in _lines:
+    # 本地补丁(notefixc_20261204)：判定放宽——og meta 的 desc 是单行的
+    # （"@作者 · 时间 图文 正文…"），原判定要求"图文"独立成行，常常判失败
+    # 导致浮页开两次。现在 post_detail 已按容器过滤图源（视频作品过滤后
+    # 没有非封面图），视频防误判交给"没有真图就退回"。
+    _all_imgs = [str(u) for u in (detail.get("images") or [])]
+    # 本地补丁(notefixc_20261204)：不再 or _all_imgs 兜底——图源已干净，
+    # 全被滤掉说明是视频作品，塞回封面正是当初混图的通道。
+    imgs = [u for u in _all_imgs if "sc=cover" not in u]
+    if "图文" not in desc and not imgs:
         # 视频作品下载失败了，别拿它的封面配图当"图文"来描述
         return {}
-
-    # 本地补丁(post_20261128)：post_detail 会混进信息流背景视频的封面（URL 带 sc=cover），
-    # 只丢掉这些；万一全被丢掉就退回原列表，别把整条作品判成没图。
-    _all_imgs = [str(u) for u in (detail.get("images") or [])]
-    imgs = [u for u in _all_imgs if "sc=cover" not in u] or _all_imgs
     if not desc and not imgs:
         return {}
 

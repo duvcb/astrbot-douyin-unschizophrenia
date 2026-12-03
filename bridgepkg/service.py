@@ -1,6 +1,6 @@
-﻿"""抖音桥常驻服务（收编版）：本地 HTTP 接口，供插件调用。
+"""抖音桥常驻服务（收编版）：本地 HTTP 接口，供插件调用。
 
-从 service.py 收编而来（本地补丁(bridgebundle_20261203)）：
+从独立的旧版 service.py 收编而来（本地补丁(bridgebundle_20261203)）：
 - 工作目录从环境变量 BRIDGE_WORKDIR 读，默认落在插件目录旁的 bridge_workdir/
   （profile、日志、status.json 都在那里）；不再写死 E 盘。
 - 端口从 BRIDGE_PORT 读（默认 9003）；插件拉起时按面板 bridge_url 的端口传。
@@ -146,6 +146,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/post_detail":
                 mid = q.get("modal_id", [""])[0]
                 return self._json(State.bridge.post_detail(mid))
+
+            if path == "/page_dump":
+                sel = q.get("sel", [""])[0]
+                return self._json(State.bridge.page_dump(sel))
 
             if path == "/video_id":
                 title = q.get("title", [""])[0]

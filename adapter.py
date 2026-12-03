@@ -1,6 +1,6 @@
-﻿"""抖音私信平台适配器。
+"""抖音私信平台适配器。
 
-把本地 Playwright 桥（bridgepkg/service.py）暴露的私信能力，包装成
+把内置桥（bridgepkg/service.py）暴露的私信能力，包装成
 AstrBot 的正式平台。这样抖音私信会走完整 pipeline：人设、历史、长期记忆、
 工具、主动消息，全部和 QQ 一致。
 
@@ -150,10 +150,31 @@ def _watch_video(url: str, view: str = "describe") -> dict:
             "grid": "",
             "sheets": [str(p) for p in (res.get("sheets") or [])],
             "is_post": bool(res.get("is_post")),
+            # 本地补丁(fmtalign_20261204)：title 以前在这里被丢掉，
+            # 私信卡片材料的"标题："行从来没生效过。补上并按 ③ 的格式剥干净。
+            "title": _mod_s.clean_title(res.get("title")),
         }
     except Exception as e:
         logger.info("[douyin-platform] 看视频失败：%s", e)
         return {}
+def _bound_session() -> str:
+    """本地补丁(idty_20261204)：身份统一——抖音侧消息绑定的身份 umo。
+
+    读面板 shared_qq_umo；为空或格式不对（必须 平台:类型:会话 三段、
+    类型是 FriendMessage/GroupMessage）返回空，事件保持抖音原生 umo。
+    """
+    u = str(_plugin_cfg().get("shared_qq_umo") or "").strip()
+    parts = u.split(":", 2)
+    if (
+        len(parts) == 3
+        and parts[0].strip()
+        and parts[1] in ("FriendMessage", "GroupMessage")
+        and parts[2].strip()
+    ):
+        return u
+    return ""
+
+
 class DouyinMessageEvent(AstrMessageEvent):
     """抖音消息事件：发送时转成桥的 /dm/send。"""
 
@@ -489,12 +510,15 @@ class DouyinPlatform(Platform):
                     if is_share:
                         images = []  # 卡片封面是签名链接，转给 pipeline 会 403
                         author = text.replace("［视频］", "").replace("[视频]", "").strip()
-                        text = "［视频］（他转来一条视频，分享自 " + (author or "某人") + "）"
+                        # 本地补丁(cardhead_20261204)：头统一成【收到转发】，不再区分视频/图文
+                        text = "【收到转发】（他转来一条抖音）"
                         if video_url:
                             text = text + " " + video_url
                         else:
                             text = text + (
-                                "\n\n（这条视频没解析出来，只有作者名。直接跟他说没收到画面，"
+                                "\n\n（这条视频没解析出来，只有作者名："
+                                + (author or "某人")
+                                + "。直接跟他说没收到画面，"
                                 "别猜内容，也别去跑代码——你没有执行权限。）"
                             )
                     # 命令类消息不参与聚合：立即投递，避免两条命令被并成一行
@@ -545,10 +569,18 @@ class DouyinPlatform(Platform):
         return s in self.COMMAND_WORDS
 
     def _tag(self, text: str) -> str:
-        """给抖音侧消息加平台标记；命令原样放行。"""
+        """给抖音侧消息加平台标记；命令原样放行。
+
+        本地补丁(cardhead_20261204)：转发卡片材料自带【收到转发】头，不再套【抖音】。
+        """
         s = str(text or "")
         stripped = s.strip()
-        if not stripped or stripped.startswith("/") or stripped.startswith("【抖音】"):
+        if (
+            not stripped
+            or stripped.startswith("/")
+            or stripped.startswith("【抖音】")
+            or stripped.startswith("【收到转发】")
+        ):
             return s
         if stripped in ("切工作", "切日常", "当前模式", "工作模式", "日常模式"):
             return s
@@ -601,7 +633,8 @@ class DouyinPlatform(Platform):
         """看完视频再发事件（后台跑，不阻塞轮询）。"""
         try:
             author = text.replace("［视频］", "").replace("[视频]", "").strip()
-            text = "［视频］（他转来一条视频，分享自 " + (author or "某人") + "）"
+            # 本地补丁(cardhead_20261204)：头统一成【收到转发】
+            text = "【收到转发】（他转来一条抖音）"
             pc = _plugin_cfg()
             view = _norm_view(pc.get("view_mode"))
             if view == "describe":
@@ -703,40 +736,36 @@ class DouyinPlatform(Platform):
                     "\n\n（这次只拿到标题，没有画面和声音。"
                     "别猜内容，也别跑代码，直接说没收到画面就行。）"
                 )
-            # 本地补丁(post_20261128)：图文作品别叫“视频”，措辞跟着换
-            if "一篇图文作品" in text:
-                text = text.replace(
-                    "［视频］（他转来一条视频，分享自 ",
-                    "［图文］（他转来一篇图文作品，分享自 ",
-                )
-                text = text.replace("\n视频内容：", "\n图文内容：")
+            # 本地补丁(cardhead_20261204)：内容行标签不再换——图文也用"视频内容：",
+            # 和自主刷（③）的格式完全一致。
             # 本地补丁(dmview_20261128)：look 模式不转述，直接把图给她
             if view in ("look", "both") and _sheets:
                 _is_post = bool((info or {}).get("is_post"))
-                _head = (
-                    "［图文］（他转来一篇图文作品，分享自 "
-                    if _is_post
-                    else "［视频］（他转来一条视频，分享自 "
-                )
-                _parts = [_head + (author or "某人") + "）"]
+                _head = "【收到转发】（他转来一条抖音）"
+                _parts = [_head]
                 _tl = str((info or {}).get("title") or "").strip()
                 if _tl:
                     _parts.append("标题：" + _tl[:60])
-                _parts.append(
-                    ("图文内容：" if _is_post else "视频内容：")
-                    + "（这轮不转述，直接看下面 %d 张图%s）"
-                    % (
-                        len(_sheets),
-                        "，配图按 2×2 拼成宫格，每张从左到右、从上到下"
-                        if _is_post
-                        else "，是按时间顺序的抽帧拼图",
+                # 本地补丁(fmtalign_20261204)：look 措辞逐字对齐自主刷（③）
+                if _is_post:
+                    _parts.append(
+                        "图文内容：（这轮不转述，直接看下面 %d 张宫格图，配图按 2×2 拼好，"
+                        "每张从左到右、从上到下）" % len(_sheets)
                     )
-                )
+                else:
+                    _parts.append(
+                        "视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，"
+                        "每张按时间顺序从左到右、从上到下）" % len(_sheets)
+                    )
                 text = "\n".join(_parts)
                 _img = list(_sheets)
-            # 评论区已经在上一步取过了，这里只负责拼出来
-            for c in picked_list:
-                text = text + "\n热评：" + c
+            # 评论区已经在上一步取过了，这里只负责拼出来。
+            # 本地补丁(fmtalign_20261204)：热评格式对齐自主刷（③）——编号列表、
+            # 每条截 80 字，不再平铺。
+            if picked_list:
+                text = text + "\n热评："
+                for _n, _c in enumerate(picked_list[:5], 1):
+                    text = text + "\n {}. {}".format(_n, str(_c)[:80])
             text = text + (
                 "\n（回他时随手一句就行，可以敷衍，不用夸也不用总结；"
                 "挑一个点说，别把视频和评论都讲一遍。"
@@ -801,6 +830,17 @@ class DouyinPlatform(Platform):
             target_name=self.target_name,
             platform=self,
         )
+        # 本地补丁(idty_20261204)：身份统一——配了 shared_qq_umo 就让抖音事件
+        # 生来带着那个身份进对话（同一 umo → 同一对话，核心五处归属校验
+        # 只比 umo 字符串，天然全过，不再依赖核心补丁）。
+        try:
+            _bound = _bound_session()
+            if _bound:
+                event.unified_msg_origin = _bound
+        except Exception as e:
+            logger.warning(
+                "[douyin-platform] 身份统一覆写失败（本条保持抖音原生 umo）：%s", e
+            )
         self.commit_event(event)
         logger.info("[douyin-platform] 收到私信：%s（图片 %d）", (text or "[图片]")[:30], len(images or []))
 

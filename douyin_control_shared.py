@@ -33,3 +33,21 @@ def norm_view(v, default: str = "look") -> str:
     if v == "both":
         return "look"
     return v if v in ("look", "describe") else default
+
+
+def clean_title(title, limit: int = 60) -> str:
+    """剥出作品标题那一行（本地补丁(fmtalign_20261204)）。
+
+    两种输入都要伺候：
+    - 推荐流卡片整块文本（多行）：@作者 / ·x天前 / 正文 / #话题 → 取正文行
+    - 图文浮页 video-desc 的 innerText（多行）：@作者 / ·x天前 / 图文 / 正文
+      / 汽水音乐:… → 跳过 @、· 和孤立的"图文"行，取正文行
+    单行兜底：剥不出就返回第一行。
+    """
+    lines = [x.strip() for x in str(title or "").splitlines() if x.strip()]
+    body = [
+        x for x in lines
+        if not x.startswith(("@", "·")) and x != "图文"
+    ]
+    pick = body[0] if body else (lines[0] if lines else "")
+    return pick.strip()[:limit]

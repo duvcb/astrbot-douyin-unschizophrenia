@@ -93,7 +93,7 @@ except Exception as _e3:
 _VV_MT = {"mtime": 0.0}
 
 PLUGIN_NAME = "astrbot_plugin_douyin_control"
-VERSION = "1.2.1"
+VERSION = "1.2.3"
 
 DEFAULTS = {
     "comment_share_enabled": True,
@@ -138,6 +138,10 @@ DEFAULTS = {
     "bridge_autostart": True,
     "bridge_headless": False,
     "bridge_workdir": "",
+    # 本地补丁(bomfix_20261204)：schema 修剪把这项剪掉后，cfg_int 的兜底
+    # DEFAULTS[key] 也缺键 → 自主刷一进清理就 KeyError('browse_frames_keep_days')。
+    # 值用原面板默认 3（拼图保留天数）。
+    "browse_frames_keep_days": 3,
 }
 
 
@@ -167,8 +171,6 @@ class DouyinControl(Star):
         self._sched_task = None
         # 共享上下文（打标 + QQ/抖音共用对话）子模块实例
         self.shared = _SC_MODULE.SharedContext(self) if _SC_MODULE is not None else None
-        # 本地补丁(autopatch_20261203)：核心 share430 补丁就绪才允许合并，boot 时再校准
-        self._merge_core_ready = True
         # 本地补丁(dycleanup_20261204)：每天清理抖音材料 / 图片路径的子模块
         self._cleanup = _CL_MODULE.DouyinCleanup(self) if _CL_MODULE is not None else None
         logger.info("[douyin] 控制插件已加载，账本：%s", self._ledger_path)
@@ -197,34 +199,9 @@ class DouyinControl(Star):
             self._ensure_tasks()
         except Exception as e:
             logger.warning("[douyin] 启动后台任务失败：%s", e)
-        # 本地补丁(autopatch_20261203)：合并上下文依赖核心 share430 补丁。
-        # 没打就自动打（写进文件，进程里还是旧代码，需重启 AstrBot 生效）；
-        # 打不上（版本漂移）就禁用合并，见 README。
-        try:
-            import importlib.util as _ilu_c
-
-            _sp_c = os.path.join(_HERE, "core_patch.py")
-            _spec_c = _ilu_c.spec_from_file_location("douyin_core_patch_main", _sp_c)
-            _mod_c = _ilu_c.module_from_spec(_spec_c)
-            _spec_c.loader.exec_module(_mod_c)
-            r = _mod_c.ensure()
-            if r["installed_before"]:
-                self._merge_core_ready = True
-            elif r["applied"] and not r["failed"]:
-                self._merge_core_ready = False
-                logger.warning(
-                    "[douyin] 已自动打 AstrBot 核心补丁(share430)：%s；重启 AstrBot 后合并上下文生效",
-                    ",".join(r["applied"]),
-                )
-            else:
-                self._merge_core_ready = False
-                logger.warning(
-                    "[douyin] 核心补丁打不上（%s），合并上下文已禁用；AstrBot 版本可能不匹配，见 README",
-                    r["failed"] or r["status"],
-                )
-        except Exception as e:
-            logger.warning("[douyin] 核心补丁流程出错（不影响其他功能）：%s", e)
-            self._merge_core_ready = True
+        # 本地补丁(idty_20261204)：核心补丁(share430) 整体退役——身份统一方案下
+        # 抖音事件生来带着绑定身份 umo，核心的归属校验天然全过，不再需要改核心。
+        # （发布版不再携带 core_patch.py；已打过补丁的旧安装也不受影响。）
         # 共享上下文：插件加载时校准一次（工作模式会自己跳过）
         if self.shared is not None:
             try:
@@ -748,7 +725,7 @@ class DouyinControl(Star):
             return v
         try:
             with open(
-                os.path.join(self.data_dir, "bridge_workdir.txt"), encoding="utf-8"
+                os.path.join(self.data_dir, "bridge_workdir.txt"), encoding="utf-8-sig"
             ) as f:
                 v = f.read().strip()
             if v:
@@ -1244,7 +1221,7 @@ class DouyinControl(Star):
             except Exception:
                 pass
         self._notify_decision(("comment", title))
-        return f"把 {data.get('author','')} 的评论「{data.get('text','')}」转发给 {targets[0]} 了。"
+        return f"把 {data.get('author','')} 的评论「{data.get('text','')}」转发给 {target_name} 了。"
 
     @filter.llm_tool(name="douyin_share")
     async def tool_share(self, event: AstrMessageEvent, title: str):
@@ -1287,7 +1264,7 @@ class DouyinControl(Star):
             return f"分享失败：{e}"
 
         if not data.get("ok"):
-            return f"分享没成功（目标：{targets[0]}），可能是分享面板里找不到这个人。"
+            return f"分享没成功（目标：{target_name}），可能是分享面板里找不到这个人。"
 
         # 点赞已经在桥里、在同一个弹窗内完成，这里只记账
         liked = ""
@@ -1307,7 +1284,7 @@ class DouyinControl(Star):
                 pass
         self._notify_decision(("video", title))
         return (
-            f"分享给 {targets[0]} 了{liked}。"
+            f"分享给 {target_name} 了{liked}。"
             f"实际转出去的是：{actual}"
         )
 
@@ -1367,19 +1344,18 @@ class DouyinControl(Star):
         if self.shared is None:
             yield event.plain_result("共享上下文子模块没加载，先看日志。")
             return
-        if len(self.shared.umos()) < 2:
+        # 本地补丁(idty_20261204)：身份统一后没有"切换指针"这个动作了——
+        # 配了绑定身份，抖音消息生来就在那个对话里，改面板即生效。
+        if not self.shared.bound:
             yield event.plain_result(
-                "还没有可合并的 QQ 会话：先在面板「⑨ 上下文｜要合并的 QQ 会话」里填"
-                "你的 QQ 会话（格式 平台:私聊:对方ID），再发一次 /合并上下文。"
+                "还没绑定身份：先在面板「⑥ 上下文｜要合并的 QQ 会话」里填"
+                "你的 QQ 会话（格式 平台:私聊:对方ID），改完即生效，不用重启。"
             )
             return
-        if self.shared._work_active():
-            yield event.plain_result("现在在工作模式，先 /切日常 再合并，不然会走成半合并的状态。")
-            return
-        self.shared.state["enabled"] = True
-        self.shared._save()
-        n = await self.shared.apply()
-        yield event.plain_result(f"合并好了，{n} 个会话共用同一份上下文。")
+        yield event.plain_result(
+            f"身份统一已生效：抖音侧消息直接以 {self.shared.bound} "
+            "的身份进同一份对话，无需切换指针。"
+        )
 
     @filter.regex(r"^\s*/?(上下文状态)\s*$")
     async def cmd_shared_status(self, event: AstrMessageEvent):
@@ -1779,7 +1755,29 @@ class DouyinControl(Star):
             else:
                 lines.append("视频内容：（没拿到画面，也没转述）")
         else:
-            lines.append("视频内容：" + (watched or "（没拿到）"))
+            # 本地补丁(fmtalign_20261204)：对齐 ② 的格式——画面描述和音频转写
+            # 拆成两行，台词不再用【画面】【台词】内部标签塞在"视频内容"底下。
+            _d_parts: list[str] = []
+            _a_parts: list[str] = []
+            _cur = "d"
+            for _line in str(watched or "").splitlines():
+                _s = _line.strip()
+                if not _s:
+                    continue
+                if _s.startswith("【台词】"):
+                    _cur = "a"
+                    _a_parts.append(_s.split("】", 1)[-1].strip())
+                    continue
+                if _s.startswith("【画面】"):
+                    _cur = "d"
+                    _d_parts.append(_s.split("】", 1)[-1].strip())
+                    continue
+                (_a_parts if _cur == "a" else _d_parts).append(_s)
+            _desc_txt = " ".join(_d_parts).strip()
+            _asr_txt = " ".join(_a_parts).strip()
+            lines.append("视频内容：" + (_desc_txt or watched or "（没拿到）"))
+            if _asr_txt:
+                lines.append("音频的文字：" + _asr_txt)
         hot = [str((c or {}).get("text") or "").strip() for c in (comments or [])]
         hot = [h for h in hot if h]
         if hot:
@@ -1855,7 +1853,9 @@ class DouyinControl(Star):
         if not getattr(self, "_material_mode", False):
             return
         try:
-            if str(event.unified_msg_origin) != self._douyin_umo():
+            # 本地补丁(idty_20261204)：身份统一后抖音事件带 QQ 身份 umo，
+            # 判"是不是抖音事件"改按平台名，不再比 umo。
+            if str(event.get_platform_name() or "") != "douyin":
                 return
         except Exception:
             return
@@ -1871,7 +1871,8 @@ class DouyinControl(Star):
             name = str(getattr(tool, "name", "") or "")
             if name.split(".")[-1].strip() != "no_reply":
                 return
-            if str(event.unified_msg_origin) != self._douyin_umo():
+            # 本地补丁(idty_20261204)：同上，改按平台名判抖音事件。
+            if str(event.get_platform_name() or "") != "douyin":
                 return
         except Exception:
             return
@@ -1937,158 +1938,36 @@ class DouyinControl(Star):
         # 预置 is_wake=True 会跳过“私聊自动唤醒”分支，is_at_or_wake_command 于是留在 False；
         # 而 process_stage 只在 is_at_or_wake_command 为真时才调 LLM —— 注入会被静默丢弃。
         ev.is_at_or_wake_command = True
+        # 本地补丁(idty_20261204)：注入事件同样做身份统一覆写，自主刷的材料
+        # 与私信进同一个对话；未配置/格式不对时保持抖音原生 umo。
+        try:
+            _parts = str(self.cfg("shared_qq_umo") or "").strip().split(":", 2)
+            if (
+                len(_parts) == 3
+                and _parts[0].strip()
+                and _parts[1] in ("FriendMessage", "GroupMessage")
+                and _parts[2].strip()
+            ):
+                ev.unified_msg_origin = ":".join(_parts)
+        except Exception as e:
+            logger.warning("[douyin] 注入事件身份统一覆写失败：%s", e)
         inst.commit_event(ev)
         return True
 
     def _spawn_remember(self, title: str, content: str, reason: str = "", comments=None) -> None:
-        """后台补充“这条视频是什么内容”，再写进会话历史。"""
-        import asyncio
+        """本地补丁(rememberretire_20261204)：转发后补看提醒整条退役。
 
-        async def run():
-            base = "" if str(content).strip() in ("", "（内容待补）") else str(content)
-            video_text = ""
-            sheets: list[str] = []
-            # 本地补丁(shareview_20261128)：转发的视频也可以选择“自己看”。
-            view = _norm_view(self.cfg("view_mode"))
-            want_sheets = view == "look"
-            mid = await self._modal_id_for_title(title)
-            if mid and (len(base) < 80 or want_sheets):
-                try:
-                    info = await self._watch_url(
-                        f"https://www.douyin.com/video/{mid}", view=view
-                    )
-                    video_text = (info.get("text") or "")[:700]
-                    if want_sheets:
-                        sheets = [
-                            str(p)
-                            for p in (info.get("sheets") or [])
-                            if os.path.isfile(str(p))
-                        ]
-                        cap = self.cfg_int("browse_material_max_images")
-                        if cap and cap > 0:
-                            sheets = sheets[:cap]
-                except Exception as e:
-                    logger.info("[douyin] 补看视频失败：%s", e)
-            # 本地补丁(hot5_20261128)：转发这条路原来一条评论都不抓，跟自主刷对齐成 抓 20 / 取 5
-            if comments is None and mid:
-                try:
-                    _cdata = await self._bridge_get(
-                        f"/comments_by_id?modal_id={urllib.parse.quote(mid)}&n=20"
-                    )
-                    _items = (_cdata or {}).get("items") or []
-                    logger.info("[douyin] 转发补看：评论抓到 %d 条（要 20 条）", len(_items))
-                    comments = sorted(
-                        _items,
-                        key=lambda c: _likes_num((c or {}).get("likes")),
-                        reverse=True,
-                    )[:5]
-                except Exception as e:
-                    logger.info("[douyin] 转发补看：评论没取到：%s", e)
-            parts = [p for p in (base, ("视频内容：" + video_text) if video_text else "") if p]
-            await self._remember_share(
-                title,
-                "\n".join(parts)[:900],
-                reason,
-                comments,
-                images=sheets,
-                look=(view == "look" and bool(sheets)),
-            )
-            # 原来这里会 POST /reload 把页面刷回首页。问题是它同步执行、要 10~20 秒，
-            # 而桥是单线程的——正好把"转发后被唤醒、马上要回消息"的那次 /dm/send 堵在队列里，
-            # 消息延迟二十多秒甚至发不出去。转发现在都按 modal_id 直开作品页，不再需要
-            # "把页面刷干净"，所以这一步直接去掉。
-
-        try:
-            asyncio.get_running_loop().create_task(run())
-        except Exception as e:
-            logger.info("[douyin] 记忆任务未启动：%s", e)
-
-    def _split_note(self, content: str):
-        """把补看结果拆成（画面描述, 台词, 评论列表）。"""
-        desc, asr = "", ""
-        comments: list[str] = []
-        cur = "d"
-        for line in str(content or "").splitlines():
-            s = line.strip()
-            if not s:
-                continue
-            if s.startswith("【评论区】"):
-                cur = "c"
-                comments.append(s.split("】", 1)[-1].strip())
-                continue
-            if s.startswith("【画面】"):
-                cur = "d"
-                desc += " " + s.split("】", 1)[-1].strip()
-                continue
-            if s.startswith("【台词】"):
-                cur = "a"
-                asr += " " + s.split("】", 1)[-1].strip()
-                continue
-            if s.startswith("【视频内容】"):
-                cur = "d"
-                desc += " " + s.split("】", 1)[-1].strip()
-                continue
-            if cur == "c" and comments:
-                comments[-1] += " " + s
-            elif cur == "a":
-                asr += " " + s
-            else:
-                desc += " " + s
-        return desc.strip(), asr.strip(), [c.strip() for c in comments if c.strip()]
+        原本转发成功后开后台任务补看（下载+评论，白烧钱），再把"你刚转了条
+        抖音视频…"提醒注入会话叫醒她补一句。主人 2026-12-04 拍板用不上了，
+        整条链停掉：这里直接返回，后台什么都不跑。函数保留是为了不动两处
+        调用点（tool_share / 评论转发成功后）。
+        """
+        return
 
     def _clean_title(self, title: str) -> str:
-        """去掉标题里混进来的 @作者 和「· x天前」，只留正文那一行。"""
-        lines = [x.strip() for x in str(title or "").splitlines() if x.strip()]
-        body = [x for x in lines if not x.startswith("@") and not x.startswith("·")]
-        pick = body[0] if body else (lines[0] if lines else "")
-        return pick.strip()[:60]
-
-    async def _remember_share(
-        self,
-        title: str,
-        content: str,
-        reason: str = "",
-        comments=None,
-        images=None,
-        look: bool = False,
-    ) -> None:
-        """把“我刚转了这条视频”写进抖音会话历史，给反思一个机会。不发送给你。"""
-        try:
-            note = "（你刚转了条抖音视频。"
-            note += "\n标题：" + self._clean_title(title)
-            desc, asr, note_comments = self._split_note(content)
-            shots = [str(p) for p in (images or []) if os.path.isfile(str(p))]
-            if look and shots:
-                # 本地补丁(shareview_20261128)：look 模式下不转述，让她自己看拼图。
-                note += (
-                    "\n视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，"
-                    "每张按时间顺序从左到右、从上到下）" % len(shots)
-                )
-            else:
-                note += "\n视频内容：" + (desc or "（没拿到）")
-            if asr:
-                note += "\n音频的文字：" + asr
-            hot = [str(x).strip() for x in (comments or []) if str(x).strip()]
-            # 转的那条（自己转的评论）和两条高赞都要留
-            merged = list(note_comments) + [h for h in hot if h not in note_comments]
-            # 本地补丁(hot5_20261128)：热评统一取 5 条
-            for c in merged[:5]:
-                note += "\n热评：" + c
-            if reason:
-                note += "\n我说：" + reason
-            note += "\n（这是你刚转出去的视频，你可以随手补一句，挑一个点说，别把视频和评论都讲一遍。"
-            note += "）"
-            # 不写历史：伪造一条入站消息把模型叫醒，让它当场就这条视频补一句
-            try:
-                if await self._inject_douyin_event(note, images=shots):
-                    logger.info("[douyin] 已把转发提醒投进会话")
-                else:
-                    logger.warning("[douyin] 没找到 douyin 平台实例，提醒没投出去")
-            except Exception as e:
-                logger.warning("[douyin] 投递提醒失败：%s", e)
-            logger.info("[douyin] 已把这次的转发写进会话历史，供反思")
-        except Exception as e:
-            logger.warning("[douyin] 写入记忆失败：%s", e)
+        """剥出标题行。本地补丁(fmtalign_20261204)：逻辑收进共用模块，
+        和私信卡片路（②）用同一个函数，保证两边标题剥法完全一致。"""
+        return _mod_s.clean_title(title)
 
     async def terminate(self):
         # 只取消，不 await：cancelled 的任务在 await 时会抛 CancelledError（BaseException），

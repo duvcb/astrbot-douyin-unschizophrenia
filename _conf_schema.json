@@ -94,7 +94,7 @@
   "view_mode": {
     "type": "string",
     "description": "⑤ 看视频｜看作品的方式",
-    "hint": "对自主刷、转来的视频、QQ 链接、图文全部生效。describe（推荐）= 视觉模型转述成文字进对话，不发图；look（不推荐） = 抽帧拼图/配图直接发进对话让她自己看，不转述，look模式一定要跟astrna插件的优化图片上下文一起用，否则太占上下文。",
+    "hint": "对自主刷、转来的视频、QQ 链接、图文全部生效。describe（推荐）= 视觉模型转述成文字进对话，不发图；look（不推荐）= 抽帧拼图/配图直接发进对话让她自己看，不转述。",
     "options": [
       "describe",
       "look"
@@ -133,8 +133,8 @@
   },
   "shared_qq_umo": {
     "type": "string",
-    "description": "⑥ 上下文｜要合并的 QQ 会话",
-    "hint": "格式 平台:私聊:对方ID，例如 aiocqhttp:FriendMessage:123456。抖音那侧自动用本插件的 douyin_user_id。留空 = 不合并，两边各聊各的。",
+    "description": "⑥ 上下文｜抖音绑定的身份会话",
+    "hint": "填一个 QQ 会话（格式 平台:私聊:对方ID），抖音消息会直接以这个身份进同一份对话（改完即生效，不用重启）。留空 = 抖音侧保持原生身份，两边各聊各的。",
     "default": ""
   }
 }
