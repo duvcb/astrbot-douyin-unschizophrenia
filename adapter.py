@@ -280,6 +280,11 @@ class DouyinPlatform(Platform):
         self._seen_texts = {}
         # 本地补丁(dmseen_20261203)：已看视频卡片从磁盘恢复，插件重载/桥重启不重投
         self._seen_ids = self._seen_load()
+        # 聚合缓冲回 __init__（agginfix_20261205）：dmseen 补丁插入时把这三行
+        # 挤进了 _seen_save 尾部，普通文字私信先到就 AttributeError
+        self._agg_buf = []
+        self._agg_images = []
+        self._agg_task = None
 
     # ---------- 已看视频卡片持久化（dmseen_20261203） ----------
 
@@ -311,8 +316,6 @@ class DouyinPlatform(Platform):
                 json.dump(self._seen_ids, f, ensure_ascii=False)
         except Exception:
             pass
-        self._agg_buf = []
-        self._agg_task = None
 
     def meta(self) -> PlatformMetadata:
         return self._meta
