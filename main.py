@@ -105,6 +105,12 @@ DEFAULTS = {
     "peak_windows": ["09:00-12:00", "14:00-18:00"],
     "weekend_all_day": True,
     "browse_material_timeout": 90,
+    # 拼图张数上限：转述(describe) 最多 150 张喂给视觉模型；
+    # 看图(look) 最多 50 张进对话（图要进上下文，得省着点）
+    "browse_material_max_images": 150,
+    "browse_material_look_max_images": 50,
+    # 抽帧方式：adaptive=按画面变化分配（默认）；uniform=每 2 秒一刀
+    "browse_frames_mode": "adaptive",
     "vision_prompt": '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n上限300字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么',
     "daily_max_shares": 10,
     "share_target_name": "",
@@ -270,24 +276,26 @@ class DouyinControl(Star):
                     self._sched_task = asyncio.create_task(self._schedule_loop())
             except Exception as e:
                 logger.warning("[douyin] 守护任务出错：%s", e)
-            # 本地补丁(bridgebundle_20261203)：内置桥守护——健康检查失败且过了
-            # 冷却就拉起 bridgepkg 版；外部桥活着时这里永远"在线"，不会重复拉起。
-            # 本地补丁(healthguard_20261203)：桥是单线程的，刷视频/抓图文时 /health
-            # 可能被卡住几秒——单次超时经常是假警报，连续两次（间隔≥60 秒）才动手。
+            # 内置桥守护：/health 不通且过了冷却就拉起 bridgepkg 版。
+            # 判据分两档——端口没人(10061 拒绝)是死透，一次就拉；
+            # 只有超时(桥单线程，刷视频/抓图文时会卡几秒)才当假警报，
+            # 连续两次（间隔≥60 秒）才动手。(fastrefuse_20261205)
             try:
                 if (
                     self.cfg_bool("bridge_autostart")
                     and time.time() - getattr(self, "_bridge_spawn_ts", 0) > 120
                 ):
-                    if not await self._bridge_alive():
-                        # 本地补丁(healthfix2_20261203)：60 秒一查，"上次失败也发生在
-                        # 约 60 秒内"= 连续两次，才动手；单次超时当假警报。
+                    kind = await self._bridge_fail_kind()
+                    if kind != "ok":
                         last_fail = getattr(self, "_bridge_fail_ts", 0)
                         now = time.time()
-                        if last_fail and now - last_fail <= 90:
+                        if kind == "refused" or (last_fail and now - last_fail <= 90):
                             self._bridge_fail_ts = 0
                             self._bridge_spawn_ts = now
-                            logger.warning("[douyin] 桥连续两次不在线，拉起内置桥…")
+                            logger.warning(
+                                "[douyin] 桥%s，拉起内置桥…",
+                                "端口无服务" if kind == "refused" else "连续两次不在线",
+                            )
                             await self._spawn_bundled_bridge()
                         else:
                             self._bridge_fail_ts = now
@@ -757,18 +765,28 @@ class DouyinControl(Star):
             pass
         return env
 
-    async def _bridge_alive(self) -> bool:
+    async def _bridge_fail_kind(self) -> str:
+        """探测桥：ok / refused(端口没人=10061，死透) / down(超时等，可能假死)。"""
         import anyio
+        import urllib.error
         import urllib.request
 
         def call():
             with urllib.request.urlopen(self._bridge_url() + "/health", timeout=3) as r:
-                return r.status == 200
+                return "ok"
 
         try:
             return await anyio.to_thread.run_sync(call)
+        except urllib.error.URLError as e:
+            reason = getattr(e, "reason", None)
+            if isinstance(reason, ConnectionRefusedError) or "10061" in str(reason):
+                return "refused"
+            return "down"
         except Exception:
-            return False
+            return "down"
+
+    async def _bridge_alive(self) -> bool:
+        return (await self._bridge_fail_kind()) == "ok"
 
     async def _spawn_bundled_bridge(self) -> None:
         """拉起收编版桥（bridgepkg/service.py）：独立进程，与 AstrBot 解耦。
@@ -1156,7 +1174,7 @@ class DouyinControl(Star):
         if not want_sheets:
             return text[:1200] if text else "链接打开了，但画面和声音都没取到。"
         sheets = [str(p) for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
-        cap = self.cfg_int("browse_material_max_images")
+        cap = self.cfg_int("browse_material_look_max_images")
         if cap and cap > 0:
             sheets = sheets[:cap]
         small = self._shrink_sheets(sheets)
@@ -1545,6 +1563,17 @@ class DouyinControl(Star):
                     self.data_dir, "browse_frames", time.strftime("%Y%m%d"), slot or "video"
                 )
             self._material_sheets = []
+            # 拼图张数上限：转述走 browse_material_max_images（150 张），
+            # 看图走 browse_material_look_max_images（50 张）
+            _cap_key = (
+                "browse_material_look_max_images"
+                if want_sheets
+                else "browse_material_max_images"
+            )
+            try:
+                _max_sheets = int(self.cfg_int(_cap_key))
+            except Exception:
+                _max_sheets = 50 if want_sheets else 150
             try:
                 res = videovision.watch(
                     url,
@@ -1553,6 +1582,8 @@ class DouyinControl(Star):
                     keep_sheets=want_sheets,
                     sheet_dir=sheet_dir,
                     describe=(_view != "look"),
+                    max_sheets=_max_sheets,
+                    frames_mode=str(self.cfg("browse_frames_mode") or "adaptive"),
                 )
             except TypeError as _e:
                 # 本地补丁(viewmode_20261128)：重载插件不会重新 import 顶层 videovision 模块，
@@ -1739,7 +1770,7 @@ class DouyinControl(Star):
         images = []
         if view == "look":
             images = [p for p in (getattr(self, "_material_sheets", []) or []) if os.path.isfile(p)]
-            cap = self.cfg_int("browse_material_max_images")
+            cap = self.cfg_int("browse_material_look_max_images")
             if cap and cap > 0:
                 images = images[:cap]
         self._material_sheets = []

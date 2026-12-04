@@ -567,7 +567,7 @@ def _split_clips(mp4: str, workdir: str, duration: float) -> list:
     return clips or [(mp4, 0.0, duration)]
 
 
-def _frames_of(clip: str, workdir: str, count: int = 0) -> list:
+def _frames_of(clip: str, workdir: str, count: int = 0, mode: str = "uniform") -> list:
     """从一个片段里抽帧，返回 [(路径, 相对秒数)]。
 
     count 为 0 时按 2 秒一帧算（最少 4 张、最多 40 张）。
@@ -577,6 +577,10 @@ def _frames_of(clip: str, workdir: str, count: int = 0) -> list:
         duration = 1.0
     if not count:
         count = max(4, min(40, int(duration / 2.0 + 0.5) or 4))
+    if mode == "adaptive" and duration >= 6:
+        _ad = _frames_adaptive(clip, workdir, count, duration)
+        if _ad:
+            return _ad
     ffmpeg = _ffmpeg_path()
     if not ffmpeg:
         return []
@@ -595,6 +599,79 @@ def _frames_of(clip: str, workdir: str, count: int = 0) -> list:
             continue
         if os.path.isfile(path) and os.path.getsize(path) > 0:
             out.append((path, round(t, 1)))
+    return out
+
+
+def _frames_adaptive(clip: str, workdir: str, target: int, duration: float) -> list:
+    """按画面变化分配帧：密集抽 2fps → 灰度差算变化曲线 → 累计权重挑 target 帧。
+
+    只解一次码：抽出来的密图本身就是拼图尺寸，挑中的直接用。
+    任何一步失败都返回空列表，调用方自动回退到均匀抽。
+    """
+    import glob
+
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return []
+    try:
+        from PIL import Image, ImageChops, ImageStat
+    except Exception:
+        return []
+    rate = 2.0
+    dense_dir = os.path.join(workdir, "dense_%d" % (abs(hash(clip)) % 100000))
+    try:
+        os.makedirs(dense_dir, exist_ok=True)
+        subprocess.run(
+            [ffmpeg, "-y", "-i", clip,
+             "-vf", "fps=%g,scale=%d:%d" % (rate, FRAME_W, FRAME_H),
+             "-q:v", "3", os.path.join(dense_dir, "d_%05d.jpg")],
+            capture_output=True, timeout=180,
+        )
+    except Exception:
+        return []
+    files = sorted(glob.glob(os.path.join(dense_dir, "d_*.jpg")))
+    if len(files) < 3:
+        return []
+    smalls = []
+    for p in files:
+        try:
+            smalls.append(Image.open(p).convert("L").resize((96, 54)))
+        except Exception:
+            smalls.append(None)
+    scores = []
+    prev = None
+    for im in smalls:
+        if im is None or prev is None:
+            scores.append(0.0)
+        else:
+            diff = ImageChops.difference(prev, im)
+            scores.append(float(ImageStat.Stat(diff).mean[0]))
+        if im is not None:
+            prev = im
+    # 3 点中值平滑：压掉硬切/闪光造成的单帧尖峰
+    smoothed = []
+    for i in range(len(scores)):
+        win = scores[max(0, i - 1): i + 2]
+        smoothed.append(sorted(win)[len(win) // 2])
+    top = max(smoothed) or 1.0
+    # 开方软化 + 保底 0.15：静止段也至少分到少量帧
+    weights = [((s / top) ** 0.5) + 0.15 for s in smoothed]
+    total = sum(weights) or 1.0
+    targets = [(k + 0.5) / target * total for k in range(target)]
+    picked, acc, k = [], 0.0, 0
+    for i, w in enumerate(weights):
+        acc += w
+        while k < len(targets) and acc >= targets[k]:
+            picked.append(i)
+            k += 1
+        if k >= len(targets):
+            break
+    out, seen = [], set()
+    for i in picked:
+        if i in seen or i >= len(files):
+            continue
+        seen.add(i)
+        out.append((files[i], round(i / rate, 1)))
     return out
 
 
@@ -641,8 +718,7 @@ def _sheets(frames: list, workdir: str, tag: str = "") -> list:
         sheets.append(
             (
                 out,
-                f"第 {len(sheets) + 1} 张拼图，含第 {s + 1}-{s + n} 个采样点"
-                f"（约 {first}-{last} 秒）",
+                f"{first}-{last} 秒（{n} 帧）",
             )
         )
     return sheets or [(p, f"约 {ts} 秒处") for p, ts in frames]
@@ -709,7 +785,16 @@ def _describe_frames(frames: list, prompt: str, cfg: dict) -> str:
                 "image_url": {"url": f"data:{_image_mime(path)};base64,{b64}"},
             }
         )
-        content.append({"type": "text", "text": f"第{i + 1}张，约 {ts} 秒处"})
+        if isinstance(ts, str):
+            content.append({"type": "text", "text": "（第%d张：%s）" % (i + 1, ts)})
+        elif isinstance(ts, float):
+            content.append(
+                {"type": "text", "text": "（第%d张：%s 秒处）" % (i + 1, ts)}
+            )
+        else:
+            content.append(
+                {"type": "text", "text": f"（第{i + 1}张，约 {ts} 秒处）"}
+            )
     content.append({"type": "text", "text": prompt})
 
     payload = {
@@ -1035,6 +1120,8 @@ def watch(
     keep_sheets: bool = False,
     sheet_dir: str = "",
     describe: bool = True,
+    max_sheets: int = 0,
+    frames_mode: str = "adaptive",
 ) -> dict:
     """看一条视频：分段喂给视觉模型，可选音轨转写。"""
     cfg = _vision_cfg()
@@ -1092,15 +1179,30 @@ def watch(
                         path = small
                 # 抽帧 → 3×3 拼图：60 秒段从 30 张原图压成 4 张拼图
                 text = ""
-                frames = _frames_of(path, workdir, 0)
+                frames = _frames_of(path, workdir, 0, mode=frames_mode)
                 if not frames:
                     raise RuntimeError("没抽到帧")
                 sheets = _sheets(frames, workdir, tag=f"clip{i}")
+                # 拼图张数上限（max_sheets）：转述 150 / 看图 50，由调用方定；
+                # 到量后剩余片段直接不看，避免长视频把视觉模型/上下文撑爆。
+                if max_sheets and max_sheets > 0:
+                    _room = int(max_sheets) - len(sheet_paths)
+                    if _room <= 0:
+                        _vision_debug("拼图到上限 %s 张，剩余片段跳过" % max_sheets)
+                        break
+                    if len(sheets) > _room:
+                        sheets = sheets[:_room]
                 sheet_paths.extend(p for p, _ in sheets)
+                _gaps = [round(frames[i + 1][1] - frames[i][1], 1) for i in range(len(frames) - 1)]
+                _even = (not _gaps) or (max(_gaps) - min(_gaps) < 2.0)
+                _gap_txt = (
+                    f"（间隔约 {_gaps[0]:g} 秒）" if (_even and _gaps)
+                    else "（各格时间点不均，按每张图标注的时间阅读）"
+                )
                 grid = (
                     f"以下 {len(sheets)} 张图是把这段片段按时间顺序拼成的 "
                     f"{SHEET_COLS}×{SHEET_ROWS} 网格图，每格是一张采样帧"
-                    f"（间隔约 2 秒），阅读顺序为从左到右、从上到下。\n"
+                    f"{_gap_txt}，阅读顺序为从左到右、从上到下。\n"
                 )
                 if not describe:
                     # 本地补丁(viewmode_20261128)：不转述，图已经收进 sheet_paths
