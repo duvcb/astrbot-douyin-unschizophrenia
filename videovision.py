@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -16,6 +17,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -27,6 +29,8 @@ BILI_CFG = os.path.join(
 )
 # 本地副本优先：这样删掉 B 站插件也不影响这里的看视频能力
 LOCAL_VISION_CFG = os.path.join(HERE, "vision_config.json")
+# 调试日志写到插件数据目录（不污染插件安装目录）
+_VLOG_DIR = os.path.join(DATA, "plugin_data", "astrbot_plugin_douyin_control")
 
 # 本地补丁(visiongate_20261203)：转述首要/兜底模型全部来自面板配置，
 # 不再有任何写死的内置默认（原 PRIMARY_/FALLBACK_/DEFAULT_ 常量已退役）。
@@ -130,11 +134,6 @@ def _plugin_model_cfg(key: str) -> dict:
         "base": (fb.get("base") or "").rstrip("/"),
         "key": fb["key"],
     }
-
-
-# 本地补丁(releasefix_20261204)：调试日志挪到插件数据目录（安全审查要求：
-# 持久化文件不得写进插件安装目录）。
-_VLOG_DIR = os.path.join(DATA, "plugin_data", "astrbot_plugin_douyin_control")
 
 
 def _vision_debug(msg: str) -> None:
@@ -349,114 +348,6 @@ def _vw_safe():
 # ---------------- 音频转写自给自足（本地补丁(stt_20261203)） ----------------
 
 
-def _stt_cfg() -> dict:
-    """音频转写配置：面板 ⑧「音频转写模型」，格式 供应商ID/模型名。
-
-    走 OpenAI 兼容的 /audio/transcriptions 接口。留空时自动找 AstrBot 里
-    标为 openai_whisper_api 类型的服务商；一个都没有就不转写。
-    """
-    raw = _cfg_str("stt_model")
-    if raw:
-        source, _, bare = raw.partition("/")
-        source = source.strip() or "sensevoice"
-        bare = bare.strip() or "FunAudioLLM/SenseVoiceSmall"
-        fb = _provider_from_astrbot(source)
-        if fb.get("key"):
-            base = (fb.get("base") or "").rstrip("/")
-            if "/v1" not in base:
-                base += "/v1"
-            return {"key": fb["key"], "base": base, "model": bare}
-        _vision_debug("音频转写 %s：供应商 %s 没配 key，忽略" % (raw, source))
-    # 留空：自动找音频转写类服务商（AstrBot 标为 openai_whisper_api 类型的）
-    try:
-        import json as _json
-
-        with open(os.path.join(DATA, "cmd_config.json"), encoding="utf-8-sig") as f:
-            d = _json.load(f)
-        for s in d.get("provider_sources") or []:
-            if str(s.get("type") or "") != "openai_whisper_api":
-                continue
-            k = s.get("key")
-            key = ""
-            if isinstance(k, list) and k:
-                key = str(k[0]).strip()
-            elif isinstance(k, str):
-                key = k.strip()
-            base = str(s.get("api_base") or "").strip()
-            if not (key and base):
-                continue
-            base = base.rstrip("/")
-            if "/v1" not in base:
-                base += "/v1"
-            # 模型按厂家猜：硅流是带命名空间的 SenseVoice，OpenAI 系默认 whisper-1
-            model = (
-                "FunAudioLLM/SenseVoiceSmall"
-                if "siliconflow" in base.lower()
-                else "whisper-1"
-            )
-            _vision_debug("音频转写留空：自动用 %s（%s）" % (s.get("id"), model))
-            return {"key": key, "base": base, "model": model}
-    except Exception as e:
-        _vision_debug("自动找音频转写供应商失败: %s" % e)
-    return {}
-
-
-def _transcribe_cloud(mp4: str, workdir: str) -> dict:
-    """云端音频转写（不再借道 video_watch，别人机器也能用）。"""
-    cfg = _stt_cfg()
-    if not cfg:
-        return {"text": "", "ok": False, "reason": "未配置音频转写模型（面板 ⑧ 音频转写模型）"}
-    mp3 = os.path.join(workdir, "audio_stt.mp3")
-    try:
-        ff = _ffmpeg_path()
-        if not ff:
-            return {"text": "", "ok": False, "reason": "没有 ffmpeg，抽不了音轨"}
-        subprocess.run(
-            [ff, "-y", "-i", mp4, "-t", "300", "-vn", "-ac", "1", "-ar", "16000",
-             "-b:a", "48k", mp3],
-            capture_output=True, timeout=180,
-        )
-    except Exception as e:
-        return {"text": "", "ok": False, "reason": f"抽音轨失败 {type(e).__name__}"}
-    if not os.path.isfile(mp3) or os.path.getsize(mp3) < 512:
-        return {"text": "", "ok": False, "reason": "抽音轨失败（音轨可能不存在）"}
-    boundary = "----dyvision%d" % int(time.time() * 1000)
-    with open(mp3, "rb") as f:
-        audio = f.read()
-    parts = [
-        (
-            "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s\r\n"
-            % (boundary, cfg["model"])
-        ).encode("utf-8"),
-        (
-            "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n"
-            "Content-Type: audio/mpeg\r\n\r\n" % boundary
-        ).encode("utf-8")
-        + audio
-        + b"\r\n",
-        ("--%s--\r\n" % boundary).encode("utf-8"),
-    ]
-    req = urllib.request.Request(
-        cfg["base"] + "/audio/transcriptions",
-        data=b"".join(parts),
-        headers={
-            "Content-Type": "multipart/form-data; boundary=" + boundary,
-            "Authorization": "Bearer " + cfg["key"],
-            "User-Agent": _HTTP_UA,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=180, context=_ssl_ctx()) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        text = str(data.get("text") or "").strip()
-        if not text:
-            return {"text": "", "ok": False, "reason": "转写返回空"}
-        return {"text": text, "ok": True, "reason": ""}
-    except Exception as e:
-        return {"text": "", "ok": False, "reason": f"转写失败 {type(e).__name__} {str(e)[:80]}"}
-
-
 
 
 def _bridge_base() -> str:
@@ -481,6 +372,74 @@ def _bridge_json(path: str) -> dict:
         _bridge_base() + path, timeout=300, context=_ssl_ctx()
     ) as r:
         return json.loads(r.read().decode("utf-8"))
+def _douyin_extractor():
+    """插件自带的抖音解析器（dycore.douyin）；导入失败就当没有。"""
+    try:
+        if HERE not in sys.path:
+            sys.path.append(HERE)  # 末尾插入：只为了让 dycore 能被 import，不抢别的模块名
+        from dycore.douyin import DouyinExtractor
+
+        return DouyinExtractor
+    except Exception as e:
+        _vision_debug("插件内解析器不可用：%s %s" % (type(e).__name__, str(e)[:80]))
+        return None
+
+
+def _download_douyin_local(url: str, out: str) -> dict:
+    """用插件自带解析器直接下抖音视频（本地补丁(toolsmove_20261205)）。
+
+    以前只借 core/data/tools 里别的插件装的解析器：别人机器上没这个目录，
+    看视频就只能退到桥抓流，标题/作者也拿不到。现在插件自带一份，
+    画质仍按解析器里的规则挑（短边 ≤720、同档优先 H.264）。
+    """
+    ex_cls = _douyin_extractor()
+    if ex_cls is None:
+        raise RuntimeError("插件内没有可用的抖音解析器")
+
+    async def _parse():
+        ex = ex_cls(timeout=20.0)
+        target = url
+        try:
+            target = await ex.resolve_short_url(url)
+        except Exception:
+            pass
+        r = await ex.parse(target)
+        if not r:
+            r = await ex.parse(url)
+        return r
+
+    r = asyncio.run(_parse())
+    if not r:
+        raise RuntimeError("抖音解析失败")
+    urls = list(getattr(r, "video_urls", None) or [])
+    if getattr(r, "video_url", None):
+        urls.insert(0, r.video_url)
+    last = None
+    for u in urls[:4]:
+        try:
+            req = urllib.request.Request(
+                u,
+                headers={
+                    "User-Agent": _HTTP_UA,
+                    "Referer": "https://www.douyin.com/",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=90, context=_ssl_ctx()) as resp:
+                data = resp.read()
+            if data and len(data) > 20000:
+                with open(out, "wb") as f:
+                    f.write(data)
+                return {
+                    "title": getattr(r, "title", "") or "",
+                    "author": getattr(r, "author", "") or "",
+                    "duration_ms": getattr(r, "duration", 0) or 0,
+                }
+            last = RuntimeError("下载内容过小（%d 字节）" % len(data or b""))
+        except Exception as e:
+            last = e
+    raise last if last else RuntimeError("下载失败")
+
+
 def _download(url: str, out: str) -> dict:
     vw = _vw_safe()
     if os.path.isfile(url):
@@ -494,7 +453,15 @@ def _download(url: str, out: str) -> dict:
 
         m = _re.search(r"/video/(\d+)", url)
         mid = m.group(1) if m else ""
-        # 1) 常规解析（只试一次）；tools 不在也没关系，下面有桥的 /video_file 兜底
+        # 1) 插件自带的解析器（本地补丁(toolsmove_20261205)：不依赖 data/tools）
+        try:
+            return _download_douyin_local(url, out)
+        except Exception as e:
+            last = e
+            _vision_debug(
+                "插件内解析器没成：%s %s" % (type(e).__name__, str(e)[:80])
+            )
+        # 2) 老路：data/tools 里别人装的解析器（这台机器上如果还有）
         if vw is not None:
             try:
                 return vw._download_douyin(url, out)
@@ -1029,18 +996,120 @@ def _watch_post(
 _LOCAL_ASR = None
 
 
+def _stt_cfg() -> dict:
+    """音频转写模型：只看插件面板 ⑤「音频转写模型」填了什么。
+
+    留空      → {}，走本地 SenseVoice（不再自动去 AstrBot 里找任何 whisper 服务商）
+    供应商ID/模型名 → 走该供应商的云端 /audio/transcriptions
+    """
+    try:
+        path = os.path.join(
+            DATA, "config", "astrbot_plugin_douyin_control_config.json"
+        )
+        with open(path, encoding="utf-8-sig") as f:
+            raw = str(json.load(f).get("stt_model") or "").strip().replace("／", "/")
+    except Exception as e:
+        _vision_debug("读插件配置失败（stt_model）: %s" % e)
+        raw = ""
+    if not raw:
+        return {}
+    if "/" not in raw:
+        _vision_debug("面板 stt_model=%s：缺供应商ID/（应为 供应商ID/模型名），忽略" % raw)
+        return {}
+    source, _, bare = raw.partition("/")
+    source, bare = source.strip(), bare.strip()
+    fb = _provider_from_astrbot(source)
+    if not fb.get("key"):
+        _vision_debug("面板 stt_model=%s：供应商 %s 没配 key，忽略" % (raw, source))
+        return {}
+    base = (fb.get("base") or "").rstrip("/")
+    if "/v1" not in base:
+        base += "/v1"
+    return {"key": fb["key"], "base": base, "model": bare}
+
+
+def _transcribe_cloud(mp4: str, workdir: str) -> dict:
+    """云端音频转写：按面板 stt_model 指定的供应商 POST /audio/transcriptions。"""
+    cfg = _stt_cfg()
+    if not cfg:
+        return {"text": "", "ok": False, "reason": "未配置云端转写（面板 ⑤ 音频转写模型）"}
+    mp3 = os.path.join(workdir, "audio_stt.mp3")
+    try:
+        ff = _ffmpeg_path()
+        if not ff:
+            return {"text": "", "ok": False, "reason": "没有 ffmpeg，抽不了音轨"}
+        # 本地补丁(asrlen_20261205)：不再截前 300 秒，整条音轨都送云端转写
+        subprocess.run(
+            [ff, "-y", "-i", mp4, "-vn", "-ac", "1", "-ar", "16000",
+             "-b:a", "48k", mp3],
+            capture_output=True, timeout=600,
+        )
+    except Exception as e:
+        return {"text": "", "ok": False, "reason": f"抽音轨失败 {type(e).__name__}"}
+    if not os.path.isfile(mp3) or os.path.getsize(mp3) < 512:
+        return {"text": "", "ok": False, "reason": "抽音轨失败（音轨可能不存在）"}
+    boundary = "----dyvision%d" % int(time.time() * 1000)
+    with open(mp3, "rb") as f:
+        audio = f.read()
+    parts = [
+        (
+            "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s\r\n"
+            % (boundary, cfg["model"])
+        ).encode("utf-8"),
+        (
+            "--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.mp3\"\r\n"
+            "Content-Type: audio/mpeg\r\n\r\n" % boundary
+        ).encode("utf-8")
+        + audio
+        + b"\r\n",
+        ("--%s--\r\n" % boundary).encode("utf-8"),
+    ]
+    req = urllib.request.Request(
+        cfg["base"] + "/audio/transcriptions",
+        data=b"".join(parts),
+        headers={
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+            "Authorization": "Bearer " + cfg["key"],
+            "User-Agent": _HTTP_UA,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600, context=_ssl_ctx()) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return {"text": "", "ok": False, "reason": "转写返回空"}
+        return {"text": text, "ok": True, "reason": ""}
+    except Exception as e:
+        return {"text": "", "ok": False, "reason": f"转写失败 {type(e).__name__} {str(e)[:80]}"}
+
+
 def _local_asr_dir() -> str:
-    """从配置里取 sensevoice 提供商的本地模型目录。"""
+    """本地 SenseVoice(ONNX) 模型目录。
+
+    优先用 AstrBot「供应商」里 id=sensevoice 那条的 stt_model；
+    那条被删/没配时，回落到插件数据目录里自带的模型，不再依赖任何面板配置。
+    """
     try:
         cfgp = os.path.join(DATA, "cmd_config.json")
         with open(cfgp, encoding="utf-8-sig") as f:
             d = json.load(f)
         for pv in d.get("provider", []):
             if isinstance(pv, dict) and str(pv.get("id")) == "sensevoice":
-                return str(pv.get("stt_model") or "")
+                p = str(pv.get("stt_model") or "").strip()
+                if p and os.path.isdir(p):
+                    return p
     except Exception:
         pass
+    for cand in (
+        os.path.join(DATA, "models", "iic", "SenseVoiceSmall-onnx"),
+        os.path.join(DATA, "models", "iic", "SenseVoiceSmall"),
+    ):
+        if os.path.isdir(cand):
+            return cand
     return ""
+
 
 
 def _local_asr_model():
@@ -1095,22 +1164,195 @@ def _local_transcribe(path: str) -> dict:
 
 
 def _asr_available() -> bool:
-    """有没有音频转写能力：面板配了云端模型，或本地 SenseVoice 可用。
-
-    本地补丁(asrgate_20261203)：取代 auto_watch_mode 面板项——
-    有能力就转写，没能力就只抽帧，不让人选。
-    """
-    if _stt_cfg():
-        return True
+    """有没有音频转写能力：面板填了云端模型算有，本地 SenseVoice 能加载也算有。"""
     try:
+        if _stt_cfg():
+            return True
         return _local_asr_model() is not None
     except Exception:
         return False
 
 
+
+
+def _asr_worker(mp4: str, workdir: str, box: dict) -> None:
+    """后台转写：结果塞进 box["r"]，异常也转成失败结果，不往外抛。
+
+    本地补丁(asrpar_20261205)：转写和抽帧/视觉互不依赖，原来串行，
+    抽帧那几十秒里云端转写只能干等；改成先起线程，用的时候再收。
+    """
+    try:
+        if _stt_cfg():
+            _vision_debug("转写：云端（面板 stt_model）")
+            box["r"] = _transcribe_cloud(mp4, workdir)
+        else:
+            _vision_debug("转写：本地 SenseVoice（面板 stt_model 留空）")
+            box["r"] = _local_transcribe(mp4)
+    except Exception as e:
+        box["r"] = {
+            "ok": False,
+            "reason": "转写异常 %s %s" % (type(e).__name__, str(e)[:60]),
+        }
+
+
+def _summarize_transcript(text: str, limit: int) -> str:
+    """转写稿超过 limit 字时，调面板 ⑧ 的转述模型压成摘要；模型不可用才硬截断。
+
+    本地补丁(asrsum_20261205)：以前是 [:ASR_MAX_CHARS] 直接扔掉后半段，
+    超过上限的内容整段消失；改成先让模型压缩，保留原话和关键信息。
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    ask = (
+        "下面是一条视频的音频转写稿，可能有错别字、缺标点、重复。\n"
+        "请压缩成不超过 %d 字的摘要：保留谁说了什么（原话尽量保留）、发生了"
+        "什么、关键人名和数字；不评价、不引申、不编造。\n"
+        "直接输出压缩后的稿子，不要任何解释。\n\n%s" % (limit, text)
+    )
+    for cfg in (_vision_cfg(), _fallback_cfg()):
+        if not (cfg or {}).get("key"):
+            continue
+        payload = {
+            "model": cfg["model"],
+            "messages": [{"role": "user", "content": ask}],
+            "temperature": 0.2,
+            "max_tokens": 3000,
+        }
+        req = urllib.request.Request(
+            str(cfg["base"]).rstrip("/") + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + cfg["key"],
+                "User-Agent": _HTTP_UA,
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        if "opencode" in str(cfg.get("base") or "").lower():
+            req.add_header("x-opencode-session", "astrbot-douyin-asrsum")
+        try:
+            with urllib.request.urlopen(req, timeout=180, context=_ssl_ctx()) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            out = (data["choices"][0]["message"]["content"] or "").strip()
+            if out:
+                _vision_debug(
+                    "转写 %d 字超过 %d，用 %s 压成 %d 字"
+                    % (len(text), limit, cfg.get("model"), len(out))
+                )
+                return out[:limit]
+        except Exception as e:
+            _vision_debug(
+                "转写压缩失败（%s）：%s %s"
+                % (cfg.get("model"), type(e).__name__, str(e)[:60])
+            )
+    _vision_debug("转写 %d 字超过 %d 且没有可用模型，硬截断" % (len(text), limit))
+    return text[:limit]
+
+
 # 本地补丁(vprompt_20261204)：画面描述提示词的内置默认（原面板项退役，
 # 用户现用提示词升级而来）。watch 的 prompt 留空时用它。
-_DEFAULT_PROMPT = '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n上限300字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么'
+_DEFAULT_PROMPT = '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样（相貌，穿搭，身材，风格）、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n字数上限＝图数✖70字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么'
+
+
+ASR_MAX_CHARS = 1500
+
+
+def _frame_divisor(duration: float) -> float:
+    """按总时长决定平均多少秒一帧（本地补丁(frametier_20261205)）。"""
+    if duration < 60:
+        # 本地补丁(shortclip_20261205)：一分钟内 1 秒一帧，整条完整覆盖
+        return 1
+    if duration < 3 * 60:
+        # 1–3 分钟用 1.5 秒一帧：从 1 秒过渡到 2 秒，避免一刀切
+        return 1.5
+    if duration <= 8 * 60:
+        return 2
+    if duration <= 15 * 60:
+        return 3
+    if duration <= 20 * 60:
+        return 4
+    if duration <= 30 * 60:
+        return 5
+    return 10
+
+
+def _frames_whole(clip: str, workdir: str, target: int) -> list:
+    """整条视频一次抽稠密帧，再按画面变化挑 target 帧：不切段、不设时长上限。
+
+    稠密帧率取 min(2fps, target*3/时长)，保证候选帧至少是目标帧的三倍，
+    权重挑选才有意义；PIL 不可用时退回等间隔取样。
+    """
+    import glob
+
+    duration = _probe_duration_ff(clip)
+    if duration <= 0:
+        return []
+    target = max(4, int(target))
+    ffmpeg = _ffmpeg_path()
+    if not ffmpeg:
+        return []
+    fps = min(2.0, max(0.05, target * 3.0 / duration))
+    dense_dir = os.path.join(workdir, "dense_whole")
+    try:
+        os.makedirs(dense_dir, exist_ok=True)
+        subprocess.run(
+            [ffmpeg, "-y", "-i", clip,
+             "-vf", "fps=%.4f,scale=%d:%d" % (fps, FRAME_W, FRAME_H),
+             "-q:v", "3", os.path.join(dense_dir, "d_%05d.jpg")],
+            capture_output=True, timeout=1800,
+        )
+    except Exception:
+        pass
+    files = sorted(glob.glob(os.path.join(dense_dir, "d_*.jpg")))
+    if not files:
+        return []
+    if len(files) <= target:
+        return [(p, round(i / fps, 1)) for i, p in enumerate(files)]
+    try:
+        from PIL import Image, ImageChops, ImageStat
+    except Exception:
+        step = len(files) / float(target)
+        idxs = [min(len(files) - 1, int(i * step)) for i in range(target)]
+        return [(files[i], round(i / fps, 1)) for i in idxs]
+    smalls = []
+    for p in files:
+        try:
+            smalls.append(Image.open(p).convert("L").resize((96, 54)))
+        except Exception:
+            smalls.append(None)
+    scores, prev = [], None
+    for im in smalls:
+        if im is None or prev is None:
+            scores.append(0.0)
+        else:
+            scores.append(float(ImageStat.Stat(ImageChops.difference(prev, im)).mean[0]))
+        if im is not None:
+            prev = im
+    smoothed = []
+    for i in range(len(scores)):
+        win = scores[max(0, i - 1): i + 2]
+        smoothed.append(sorted(win)[len(win) // 2])
+    top = max(smoothed) or 1.0
+    weights = [((s / top) ** 0.5) + 0.15 for s in smoothed]
+    total = sum(weights) or 1.0
+    marks = [(k + 0.5) / target * total for k in range(target)]
+    picked, acc, k = [], 0.0, 0
+    for i, w in enumerate(weights):
+        acc += w
+        while k < len(marks) and acc >= marks[k]:
+            picked.append(i)
+            k += 1
+        if k >= len(marks):
+            break
+    out, seen = [], set()
+    for i in picked:
+        if i in seen or i >= len(files):
+            continue
+        seen.add(i)
+        out.append((files[i], round(i / fps, 1)))
+    return out
 
 
 def watch(
@@ -1135,6 +1377,8 @@ def watch(
     workdir = tempfile.mkdtemp(prefix="vv_")
     mp4 = os.path.join(workdir, "src.mp4")
     sheet_paths: list[str] = []  # 本地补丁(viewmode_20261128)：要交给会话的抽帧拼图
+    asr_box: dict = {}  # 本地补丁(asrpar_20261205)：后台转写的结果中转站
+    asr_thread = None
     try:
         # 本地补丁(post_20261128)：/note、/slides 一定是图文，别白等 mp4 下载
         import re as _re2
@@ -1166,104 +1410,99 @@ def watch(
         vw = _vw_safe()
         duration = _probe_duration_ff(mp4)
 
-        clips = _split_clips(mp4, workdir, duration)
+        # 本地补丁(frametier_20261205)：不再限制 180 秒——按总时长定目标帧数，
+        # 整条视频一次抽稠密帧后按画面变化挑帧；每 180 帧（20 张拼图）喂一次模型。
+        # 实测 20 张一次：8.7 MB 请求体、34 秒返回，与 4 张的 31 秒基本持平。
+        divisor = _frame_divisor(duration)
+        target = max(4, int(duration / divisor + 0.5))
+        _vision_debug("整条观看：时长 %.1fs，%s 秒/帧，目标 %d 帧" % (duration, divisor, target))
+        frames_all = _frames_whole(mp4, workdir, target)
+        if not frames_all:
+            raise RuntimeError("没抽到帧")
+
+        # 本地补丁(asrpar_20261205)：等抽帧做完再起转写线程——抽帧是 CPU 打满的，
+        # 跟它抢只会两边都慢；后面的视觉调用是在等网络，转写正好藏进那段等待里。
+        if with_asr:
+            asr_thread = threading.Thread(
+                target=_asr_worker, args=(mp4, workdir, asr_box), daemon=True
+            )
+            asr_thread.start()
+        groups = [frames_all[i:i + 180] for i in range(0, len(frames_all), 180)]
+        sheet_cap = 70 if describe else 50
+        _vision_debug("选中 %d 帧，分 %d 批，拼图上限 %d 张"
+                      % (len(frames_all), len(groups), sheet_cap))
         descs = []
-        for i, (path, start, length) in enumerate(clips):
+        for gi, group in enumerate(groups):
+            start = group[0][1]
+            sheets = _sheets(group, workdir, tag="g%d" % gi)
+            if not sheets:
+                continue
+            room = sheet_cap - len(sheet_paths)
+            if room <= 0:
+                _vision_debug("拼图到上限 %s 张，剩余片段跳过" % sheet_cap)
+                break
+            if len(sheets) > room:
+                sheets = sheets[:room]
+            sheet_paths.extend(p for p, _ in sheets)
+            grid = (
+                f"以下 {len(sheets)} 张图是把这段视频按时间顺序拼成的 "
+                f"{SHEET_COLS}×{SHEET_ROWS} 网格图，每格是一张采样帧"
+                f"（间隔约 {divisor} 秒），阅读顺序为从左到右、从上到下。\n"
+            )
+            if not describe:
+                # 本地补丁(viewmode_20261128)：不转述，图已经收进 sheet_paths
+                continue
             ask = prompt or _DEFAULT_PROMPT
-            if len(clips) > 1:
-                ask = f"这是整条视频的第 {i + 1}/{len(clips)} 段（约 {int(start)} 秒处开始）。" + ask
+            if len(groups) > 1:
+                ask = f"这是整条视频的第 {gi + 1}/{len(groups)} 段（约 {int(start)} 秒处开始）。" + ask
+            text = ""
             try:
-                if os.path.getsize(path) > MAX_CLIP_BYTES:
-                    small = _shrink_clip(path, workdir)
-                    if small:
-                        path = small
-                # 抽帧 → 3×3 拼图：60 秒段从 30 张原图压成 4 张拼图
-                text = ""
-                frames = _frames_of(path, workdir, 0, mode=frames_mode)
-                if not frames:
-                    raise RuntimeError("没抽到帧")
-                sheets = _sheets(frames, workdir, tag=f"clip{i}")
-                # 拼图张数上限（max_sheets）：转述 150 / 看图 50，由调用方定；
-                # 到量后剩余片段直接不看，避免长视频把视觉模型/上下文撑爆。
-                if max_sheets and max_sheets > 0:
-                    _room = int(max_sheets) - len(sheet_paths)
-                    if _room <= 0:
-                        _vision_debug("拼图到上限 %s 张，剩余片段跳过" % max_sheets)
-                        break
-                    if len(sheets) > _room:
-                        sheets = sheets[:_room]
-                sheet_paths.extend(p for p, _ in sheets)
-                _gaps = [round(frames[i + 1][1] - frames[i][1], 1) for i in range(len(frames) - 1)]
-                _even = (not _gaps) or (max(_gaps) - min(_gaps) < 2.0)
-                _gap_txt = (
-                    f"（间隔约 {_gaps[0]:g} 秒）" if (_even and _gaps)
-                    else "（各格时间点不均，按每张图标注的时间阅读）"
-                )
-                grid = (
-                    f"以下 {len(sheets)} 张图是把这段片段按时间顺序拼成的 "
-                    f"{SHEET_COLS}×{SHEET_ROWS} 网格图，每格是一张采样帧"
-                    f"{_gap_txt}，阅读顺序为从左到右、从上到下。\n"
-                )
-                if not describe:
-                    # 本地补丁(viewmode_20261128)：不转述，图已经收进 sheet_paths
-                    continue
-                try:
-                    text = _describe_frames(sheets, grid + ask, cfg)
-                except Exception as e1:
-                    # 首要模型没看成（图多/限流/超时都算）→ 换兜底模型再试一次
-                    fb = _fallback_cfg()
-                    _vision_debug(
-                        "首要模型没看成：%s %s，改用 %s 再试"
-                        % (type(e1).__name__, str(e1)[:80], fb.get("model"))
+                text = _describe_frames(sheets, grid + ask, cfg)
+            except Exception as e1:
+                # 首要模型没看成（图多/限流/超时都算）→ 换兜底模型再试一次
+                fb = _fallback_cfg()
+                if not fb.get("key"):
+                    raise RuntimeError(
+                        f"首要视觉模型失败（{type(e1).__name__}），且未配置兜底模型"
                     )
-                    if not fb.get("key"):
-                        raise RuntimeError(
-                            f"首要视觉模型失败（{type(e1).__name__}），且未配置兜底模型"
-                        )
-                    try:
-                        text = _describe_frames(sheets, grid + ask, fb)
-                        _vision_debug("兜底模型 %s 成功（第 %d 段）" % (fb.get("model"), i + 1))
-                    except Exception as e2:
-                        raise RuntimeError(
-                            f"首要视觉模型失败（{type(e1).__name__}），"
-                            f"兜底模型也失败（{type(e2).__name__} {str(e2)[:40]}）"
-                        )
-            except Exception as e:
-                text = f"（第 {i + 1} 段没看成：{type(e).__name__} {str(e)[:60]}）"
+                try:
+                    text = _describe_frames(sheets, grid + ask, fb)
+                    _vision_debug("兜底模型 %s 成功（第 %d 段）" % (fb.get("model"), gi + 1))
+                except Exception as e2:
+                    raise RuntimeError(
+                        f"首要视觉模型失败（{type(e1).__name__}），"
+                        f"兜底模型也失败（{type(e2).__name__} {str(e2)[:40]}）"
+                    )
             if text:
-                descs.append(f"[第{i + 1}段 {int(start)}s] {text}")
+                descs.append(f"[第{gi + 1}段 {int(start)}s] {text}")
 
         transcript = ""
         asr_note = ""
         parts = []
         if with_asr:
-            # 本地补丁(asrfallback_20261203)：转写只有一条路，失败就认了——
-            # 面板配了 stt_model 走云端，没配走本地 SenseVoice，互不兜底。
-            if _stt_cfg():
-                _vision_debug("转写：用面板配置的云端模型")
-                for path, start, length in clips:
-                    r = _transcribe_cloud(path, workdir)
-                    if r.get("ok") and r.get("text"):
-                        parts.append(str(r["text"]).strip())
-                    elif not r.get("ok"):
-                        asr_note = str(r.get("reason") or "转写失败")
+            # 本地补丁(asrpar_20261205)：这里只等后台线程的结果，走哪条路由线程自己判断
+            if asr_thread is not None:
+                asr_thread.join()
+            r = asr_box.get("r") or {"ok": False, "reason": "转写没有返回结果"}
+            if r.get("ok") and r.get("text"):
+                parts.append(str(r["text"]).strip())
+            elif r.get("nospeech"):
+                asr_note = "（音频里没有语音，没转写）"
+            elif not r.get("ok"):
+                asr_note = str(r.get("reason") or "转写失败")
+            raw_transcript = " ".join(parts).strip()
+            if len(raw_transcript) > ASR_MAX_CHARS:
+                # 本地补丁(asrsum_20261205)：超上限先让模型压缩，压不动才截断
+                transcript = _summarize_transcript(raw_transcript, ASR_MAX_CHARS)
             else:
-                for i, (path, start, length) in enumerate(clips):
-                    r = _local_transcribe(path)
-                    if r.get("ok") and r.get("text"):
-                        parts.append(str(r["text"]).strip())
-                    elif r.get("nospeech"):
-                        asr_note = "（音频里没有语音，没转写）"
-                    elif not r.get("ok"):
-                        asr_note = str(r.get("reason") or "转写失败")
-            transcript = " ".join(parts).strip()
+                transcript = raw_transcript
 
         return {
             "ok": True,
             "title": info.get("title", ""),
             "author": info.get("author", ""),
             "duration": round(duration, 1),
-            "segments": len(clips),
+            "segments": len(groups),
             "descriptions": descs,
             "transcript": transcript,
             "asr_note": asr_note,
@@ -1271,6 +1510,10 @@ def watch(
         }
     finally:
         import shutil
+
+        # 本地补丁(asrpar_20261205)：删临时目录前先等后台转写收尾，别让线程踩空的文件
+        if asr_thread is not None and asr_thread.is_alive():
+            asr_thread.join(timeout=180)
 
         # 本地补丁(viewmode_20261128)：要把拼图交给会话时，先拷出持久副本再删临时目录
         if keep_sheets and sheet_dir and sheet_paths:

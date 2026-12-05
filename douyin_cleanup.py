@@ -94,6 +94,15 @@ def _is_forwarded_video(msg):
     return any(s in head for s in _FWD_SUBSTRINGS)
 
 
+_SAID_RE = re.compile(r"（他刚才还说了：(.*?)，一并回应，别拆成两条。）", re.S)
+
+
+def _parse_said(text) -> str:
+    """清理时要保住他自己说的话（合并进材料的那句），压缩时单独留一行。"""
+    m = _SAID_RE.search(str(text or ""))
+    return m.group(1).strip()[:120] if m else ""
+
+
 def _parse_forwarded(text, summary: str = ""):
     """你转来的视频/图文：保留 头 + 标题 + 概况 + 热评。
 
@@ -101,6 +110,7 @@ def _parse_forwarded(text, summary: str = ""):
     （热评：\n 1. xxx）两种格式；压缩头统一成【收到转发·已压缩】。
     本地补丁(cardsum_20261204)：卡片也走概括——summary 非空时插"概况："行。
     """
+    said = _parse_said(text)
     lines = [x.rstrip() for x in str(text).splitlines()]
     head = ""
     title = ""
@@ -138,6 +148,8 @@ def _parse_forwarded(text, summary: str = ""):
         out.append(title)
     if summary:
         out.append("概况：" + summary)
+    if said:
+        out.append("他说：" + said)
     out.extend("热评：" + h for h in hot[:3])
     return "\n".join(out)
 
@@ -320,6 +332,7 @@ async def _compress_materials(
         if text.startswith("【自主观看·插件注入·已压缩】"):
             continue
         title, hot = _parse_material(text)
+        said = _parse_said(text)
         summary = ""
         if summarize and provider is not None:
             within_limit = max_summaries <= 0 or summarized < max_summaries
@@ -333,6 +346,9 @@ async def _compress_materials(
         new_text = "【自主观看·插件注入·已压缩】标题：" + (title or "（无标题）")
         if summary:
             new_text += "\n概况：" + summary
+        if said:
+            new_text += "\n他说：" + said
+        if summary:
             if keep_hot > 0 and hot:
                 new_text += "\n热评："
                 for n, h in enumerate(hot[:keep_hot], 1):

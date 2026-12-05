@@ -681,6 +681,7 @@ class DouyinBridge:
                 sel or "")
         except Exception as e:
             return {"error": str(e)}
+
     def post_detail(self, modal_id: str) -> dict:
         """抓图文作品：正文 + 图片地址（视频作品也会返回正文）。
 
@@ -698,7 +699,10 @@ class DouyinBridge:
                 // 推荐流（tos-cn-p 帧图）、侧栏缩略图、聊天面板的历史分享卡片，
                 // 全页扫描怎么过滤都会混（dump 实锤）。容器：data-e2e=
                 // "modal-video-container"，全页唯一。
-                const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                // 图文作品是独立页面（/note/<id>），容器叫 note-detail；
+                // 视频浮页还是 modal-video-container，两者互斥。
+                const modal = document.querySelector('[data-e2e="modal-video-container"]')
+                    || document.querySelector('[data-e2e="note-detail"]');
                 if (!modal) {
                     return {desc: "", images: [], hasVideo: false, modal: false};
                 }
@@ -713,6 +717,17 @@ class DouyinBridge:
                 });
                 let desc = "";
                 if (descEl) desc = (descEl.innerText || '');
+                if (!desc) {
+                    // 图文页没有 video-desc：innerText 里混着点赞数、作者信息、发布时间，
+                    // 正文那一行通常最长（带话题标签），取最长的一行。
+                    const lines = (modal.innerText || '').split('\n');
+                    let best = '';
+                    lines.forEach(function (l) {
+                        l = (l || '').trim();
+                        if (l.length >= 6 && l.length > best.length) best = l;
+                    });
+                    desc = best;
+                }
                 // 同一张图会渲染两份：真实滑块图 + 高斯模糊衬底（同 base id、
                 // 衬底更大）。按 ~ 前的 base id 去重，同 id 保留尺寸较小的一份
                 // （滑块本图），衬底不要。
@@ -1737,7 +1752,22 @@ class DouyinBridge:
         return False
 
     @_busy_guard
-    def share(self, target: str, title: str = "", modal_id: str = "") -> dict:
+    def _digg_liked(self) -> bool:
+        """当前作品是不是已经点过赞（避免按 z 又把它取消掉）。"""
+        try:
+            return bool(self.page.evaluate(r"""() => {
+                const el = document.querySelector('[data-e2e="video-player-digg"]');
+                if (!el) return false;
+                const cls = (el.className || '').toString();
+                if (/liked|isLiked|active|selected/i.test(cls)) return true;
+                const txt = (el.getAttribute('aria-label') || '') + (el.getAttribute('title') || '');
+                if (/取消|已赞|已点赞/.test(txt)) return true;
+                return false;
+            }"""))
+        except Exception:
+            return False
+
+    def share(self, target: str, title: str = "", modal_id: str = "", like: bool = True) -> dict:
         """把视频原生转发给某个朋友（分享 → 发送给朋友 → 选人 → 分享）。
 
         有 modal_id 就按 id 直开，没有才回退到按标题找推荐流里的卡片。
@@ -1794,24 +1824,29 @@ class DouyinBridge:
 
         # 1.5 顺手点赞：先把焦点从输入框挪开，再按 z
         liked = False
-        try:
-            focus = self.page.evaluate(r"""() => {
-                const a = document.activeElement;
-                const info = a ? (a.tagName + '|' + (a.getAttribute('placeholder') || '') + '|' + (a.type || '')) : '';
-                if (a && a.blur) a.blur();
-                return info;
-            }""")
-            self._log("share: 点赞前焦点=%s" % (focus or "无"))
-            self.page.wait_for_timeout(300)
-            # 点一下播放器把焦点落到页面上（输入框被 blur 后仍可能残留）
-            self.page.mouse.click(520, 450)
-            self.page.wait_for_timeout(300)
-            self.page.keyboard.press("z")
-            self.page.wait_for_timeout(900)
-            liked = True
-            self._log("share: 按 z 点赞")
-        except Exception as e:
-            self._log("share: 点赞失败", e)
+        if not like:
+            self._log("share: 这次不点赞（开关关闭或额度用完）")
+        elif self._digg_liked():
+            self._log("share: 这条已经点过赞了，不再按 z（避免取消）")
+        else:
+            try:
+                focus = self.page.evaluate(r"""() => {
+                    const a = document.activeElement;
+                    const info = a ? (a.tagName + '|' + (a.getAttribute('placeholder') || '') + '|' + (a.type || '')) : '';
+                    if (a && a.blur) a.blur();
+                    return info;
+                }""")
+                self._log("share: 点赞前焦点=%s" % (focus or "无"))
+                self.page.wait_for_timeout(300)
+                # 点一下播放器把焦点落到页面上（输入框被 blur 后仍可能残留）
+                self.page.mouse.click(520, 450)
+                self.page.wait_for_timeout(300)
+                self.page.keyboard.press("z")
+                self.page.wait_for_timeout(900)
+                liked = True
+                self._log("share: 按 z 点赞")
+            except Exception as e:
+                self._log("share: 点赞失败", e)
 
         # 2. 打开分享面板：data-e2e 定位 + 唯一匹配，不用固定坐标
         if not self._open_share_panel():
@@ -2033,6 +2068,9 @@ class DouyinBridge:
         window.__dy_seen_dirty = false;
         window.__dy_seen_saved_at = 0;
         window.__dy_trace = [];
+        // 引用块按 DOM 元素去重：同一个节点只报一次，
+        // 但同一视频被再次引用是新节点 → 照样上报（不能走 7 天的已读集合）
+        window.__dy_qseen = window.__dy_qseen || new WeakSet();
         const isCmd = (t) => /^\/|^(切工作|切日常|当前模式|工作模式|日常模式|合并上下文|取消合并|上下文状态)$/.test(t);
         const grab = () => {
             const panel = document.querySelector('[data-e2e="im-dialog"]');
@@ -2048,8 +2086,12 @@ class DouyinBridge:
             });
             for (const el of top) {
                 const cls = (el.className || '').toString();
+                const isQuoteRef = /ShareAwemeref/i.test(cls);
                 let isMine = /isFromMe/i.test(cls);
-                if (!isMine && /ShareAweme/i.test(cls)) {
+                if (isQuoteRef) isMine = false;
+                // 引用块不参与"靠右就是自己发的"位置判定：它挂在对方消息下方，
+                // 用位置判会误判成 isMine，适配器就把整条引用丢了。
+                if (!isQuoteRef && !isMine && /ShareAweme/i.test(cls)) {
                     const pr = panel.getBoundingClientRect();
                     const inner = el.querySelector('div') || el;
                     const r2 = inner.getBoundingClientRect();
@@ -2066,14 +2108,21 @@ class DouyinBridge:
                     const panelRect = panel.getBoundingClientRect();
                     const itemRect = el.getBoundingClientRect();
                     if (itemRect.width <= 5) continue;
-                    if (itemRect.bottom < panelRect.top - 8 ||
-                        itemRect.top > panelRect.bottom + 8) continue;
+                    // 引用块（ShareAwemeref）永远渲染在新消息气泡的下方，
+                    // 刚发出来时常有一半在面板可视区之外；它又不是"旧消息"，
+                    // 所以只挡"整条在面板上方"的，不挡下方。
+                    if (isQuoteRef) {
+                        if (itemRect.bottom < panelRect.top - 8) continue;
+                    } else if (itemRect.bottom < panelRect.top - 8 ||
+                               itemRect.top > panelRect.bottom + 8) continue;
                 }
                 let txt = '';
                 const pure = el.querySelector('[class*="pureText"]');
                 if (pure) txt = pure.innerText || '';
                 let vidUrl = '';
-                if (/ShareAweme/i.test(cls)) {
+                if (isQuoteRef) {
+                    txt = '［引用视频］' + ((el.innerText || '').replace(/\n/g, ' ').trim());
+                } else if (/ShareAweme/i.test(cls)) {
                     const nm = el.querySelector('[class*="authorName"]');
                     txt = '［视频］' + (nm ? nm.innerText.trim() : '');
                     const a = el.querySelector('a[href*="/video/"]') || el.closest('a[href*="/video/"]');
@@ -2090,6 +2139,15 @@ class DouyinBridge:
                     if (!/^https?:/.test(src)) return;
                     if (imgs.indexOf(src) < 0) imgs.push(src);
                 });
+                // 引用视频的封面只有 40px 高，会被上面的 60px 过滤掉；
+                // 但它是区分"引用了哪条视频"的唯一线索，这里补上。
+                if (isQuoteRef) {
+                    const cov = el.querySelector('img');
+                    if (cov) {
+                        const cs = cov.currentSrc || cov.src || '';
+                        if (/^https?:/.test(cs) && imgs.indexOf(cs) < 0) imgs.push(cs);
+                    }
+                }
                 if (!txt && !imgs.length) continue;
                 // 封面的签名参数（x-expires/x-signature）每次都会变，只用路径做键，
                 // 才认得出一条卡片是不是之前上报过的同一张。
@@ -2101,6 +2159,23 @@ class DouyinBridge:
                 }
                 const key = txt + '|' + imgId;
                 const now = Date.now();
+                if (isQuoteRef) {
+                    // 引用块单独处理：按元素去重，绕过已读集合，
+                    // 这样"同一条视频再引用一次"也能被当成新事件上报。
+                    if (window.__dy_qseen.has(el)) continue;
+                    window.__dy_qseen.add(el);
+                    const hashes = Array.from(el.querySelectorAll('img')).map(im => {
+                        const s = String(im.currentSrc || im.src || '');
+                        const m = s.match(/([0-9a-f]{16,})/i);
+                        return m ? m[1].toLowerCase() : '';
+                    }).filter(Boolean);
+                    window.__dy_events.push({
+                        text: txt, isMine: false, images: imgs.slice(0, 3),
+                        video_url: '', ts: now, kind: 'quote_video',
+                        qimg: hashes.length ? hashes.join(',') : imgId,
+                    });
+                    continue;
+                }
                 // 同一个 DOM 节点同样的内容，只上报一次（防每 0.7 秒重复）
                 if (el.__dyKey === key) continue;
                 el.__dyKey = key;
@@ -2517,6 +2592,228 @@ class DouyinBridge:
         except Exception as e:
             log("取最后卡片失败:", e)
             return {}
+
+    def dm_quote_title(self, name: str = "", qimg: str = "") -> dict:
+        """点开"被引用的那条视频"读标题，读完收掉浮层，私信面板不动。
+
+        qimg 是引用块的封面地址，用来在面板里认出"这一条"引用（同一屏可能有多个）；
+        认不出就返回空标题，绝不退回点别人的引用块——那会吐出别的视频的标题。
+        """
+        out = {"ok": False, "title": ""}
+        try:
+            if not self.open_message_panel():
+                return out
+            if name and not self.dm_open(name):
+                return out
+            self.page.wait_for_timeout(1200)
+            rect = None
+            for _try in range(3):
+                rect = self.page.evaluate(r"""(arg) => {
+                const panel = document.querySelector('[data-e2e="im-dialog"]');
+                if (!panel) return null;
+                const pr = panel.getBoundingClientRect();
+                // 抖音的封面地址会换域名/换路径形态（p3/p9/p11、obj/tos-… 与
+                // image-cut-tos-priv/…），唯一稳定的是url里的资源哈希，按它比。
+                const hashOf = (u) => {
+                    const m = String(u || '').match(/([0-9a-f]{16,})/i);
+                    return m ? m[1].toLowerCase() : '';
+                };
+                const wantRaw = arg && arg.qimg ? String(arg.qimg) : '';
+                const wants = wantRaw ? wantRaw.split(',').map(x => hashOf(x) || x).filter(Boolean) : [];
+                const cands = Array.from(panel.querySelectorAll('[class*="ShareAwemerefContainer"]'))
+                    .filter(e => {
+                        const r = e.getBoundingClientRect();
+                        if (!(r.width > 50 && r.height > 10 &&
+                              r.bottom > pr.top && r.top < pr.bottom)) return false;
+                        if (!wants.length) return true;
+                        // 引用块里除了封面还有播放遮罩等 img，任一命中即可
+                        return Array.from(e.querySelectorAll('img')).some(im => {
+                            const raw = String(im.currentSrc || im.src || '');
+                            const s = hashOf(raw) || raw.split('?')[0];
+                            if (!s) return false;
+                            return wants.some(x => s === x || s.indexOf(x) === 0 || x.indexOf(s) === 0);
+                        });
+                    });
+                if (!cands.length) return null;
+                const e = cands[cands.length - 1];
+                const r = e.getBoundingClientRect();
+                const nodeHashes = Array.from(e.querySelectorAll('img')).map(im => {
+                    const s = String(im.currentSrc || im.src || '');
+                    const m = s.match(/([0-9a-f]{16,})/i);
+                    return m ? m[1].toLowerCase() : '';
+                }).filter(Boolean);
+                return {x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+                        cands: cands.length, nodeHashes: nodeHashes,
+                        ypos: Math.round(r.y)};
+            }""", {"qimg": qimg or ""})
+            if not rect:
+                return out
+            before = {id(pg) for pg in self.ctx.pages}
+            self.page.mouse.click(rect["x"], rect["y"])
+            self.page.wait_for_timeout(4000)
+            page = None
+            for pg in self.ctx.pages:
+                if id(pg) not in before:
+                    page = pg
+                    break
+            new_tab = page is not None
+            if page is None:
+                page = self.page
+            try:
+                out["title"] = page.evaluate(r"""() => {
+                    const og = document.querySelector('meta[property="og:title"]');
+                    let t = og ? (og.getAttribute('content') || '') : '';
+                    if (!t) {
+                        const d = document.querySelector('[data-e2e="video-desc"]');
+                        if (d) t = (d.innerText || '').trim();
+                    }
+                    if (!t) t = document.title || '';
+                    return t.replace(/\s+/g, ' ').trim().slice(0, 120);
+                }""") or ""
+            except Exception:
+                pass
+            if not new_tab:
+                # 同页浮层：整页 og:title/document.title 可能是推荐流里别的视频，
+                # 只认浮层容器里那一条的 video-desc。
+                try:
+                    _t2 = page.evaluate(r"""() => {
+                        const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                        let t = '';
+                        if (modal) {
+                            const inView = (r) => (r.height > 0 && r.bottom > 0 && r.y < innerHeight);
+                            modal.querySelectorAll('[data-e2e="video-desc"]').forEach(el => {
+                                if (t) return;
+                                if (inView(el.getBoundingClientRect())) t = (el.innerText || '').trim();
+                            });
+                        }
+                        return t.replace(/\s+/g, ' ').trim().slice(0, 120);
+                    }""") or ""
+                    if _t2:
+                        out["title"] = _t2
+                except Exception:
+                    pass
+            out["ok"] = bool(out["title"])
+            log("quote_title want=%s cands=%s node=%s y=%s mode=%s title=%s" % (
+                (qimg or "")[:60],
+                rect.get("cands"), ",".join((rect.get("nodeHashes") or [])[:3])[:60],
+                rect.get("ypos"), "newtab" if new_tab else "same",
+                (out["title"] or "")[:40],
+            ))
+            try:
+                if new_tab:
+                    page.close()
+                else:
+                    self.page.keyboard.press("Escape")
+                    self.page.wait_for_timeout(800)
+            except Exception:
+                pass
+            return out
+        except Exception as e:
+            log("quote_title 失败:", e)
+            return out
+
+
+    def dm_comment_video_id(self, name: str = "", title: str = "") -> dict:
+        """点开"转发评论"卡片，返回 {"modal_id": 视频ID, "text": 卡片当前文字}。
+
+        面板里可能同时挂着好几条转发评论：按"来自视频 <标题前缀>"认准这一条，
+        只点面板可视区内的卡片，并且点封面（卡片左边是文字、右边是封面，点封面才开视频）。
+        """
+        import re as _re
+
+        try:
+            if not self.open_message_panel():
+                return ""
+            if name and not self.dm_open(name):
+                return ""
+            self._scroll_messages_bottom()
+            self.page.wait_for_timeout(800)
+            rect = None
+            for _try in range(3):
+                rect = self.page.evaluate(r"""(arg) => {
+                const panel = document.querySelector('[data-e2e="im-dialog"]');
+                if (!panel) return null;
+                const pr = panel.getBoundingClientRect();
+                const all = Array.from(panel.querySelectorAll('[class*="MessageItem"]'));
+                const top = all.filter(el => {
+                    let p = el.parentElement;
+                    while (p && p !== panel) {
+                        if ((p.className || '').toString().includes('MessageItem')) return false;
+                        p = p.parentElement;
+                    }
+                    return true;
+                });
+                const want = (arg && arg.title) ? String(arg.title).trim().slice(0, 10) : '';
+                let hits = top.filter(el => {
+                    const t = (el.innerText || '').replace(/\n/g, ' ');
+                    if (t.indexOf('来自视频') < 0 && t.indexOf('来自图文') < 0) return false;
+                    if (want && t.indexOf(want) < 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 60 && r.height > 20;
+                });
+                // 只认面板可视区内的卡片：点面板外的坐标不会触发任何东西
+                hits = hits.filter(el => {
+                    const r = el.getBoundingClientRect();
+                    return r.bottom > pr.top + 4 && r.top < pr.bottom - 4;
+                });
+                if (!hits.length) return null;
+                hits.sort((a, b) => b.getBoundingClientRect().y - a.getBoundingClientRect().y);
+                const e = hits[0];
+                const im = Array.from(e.querySelectorAll('img'))
+                    .map(im => ({im: im, r: im.getBoundingClientRect()}))
+                    .filter(x => x.r.width > 24 && x.r.height > 24)
+                    .sort((a, b) => b.r.x - a.r.x)[0];
+                const t = im ? im.r : e.getBoundingClientRect();
+                return {x: Math.round(t.x + t.width / 2), y: Math.round(t.y + t.height / 2),
+                        text: (e.innerText || '').replace(/\n/g, ' ').slice(0, 60)};
+                }""", {"title": title or ""})
+                if not rect:
+                    break
+                # 卡片是先渲染占位、后填内容的：拿到"当前评论不可见"就等一会儿重读
+                if "当前评论不可见" not in str(rect.get("text") or ""):
+                    break
+                self.page.wait_for_timeout(800)
+            if not rect:
+                log("comment_id: 没找到可视区内的转发评论卡片（title=%s）" % (title or "")[:30])
+                return {}
+            before = {id(pg) for pg in self.ctx.pages}
+            self.page.mouse.click(rect["x"], rect["y"])
+            self.page.wait_for_timeout(3500)
+            mid = ""
+            for pg in self.ctx.pages:
+                u = pg.url or ""
+                m = _re.search(r"modal_id=(\d+)", u) or _re.search(r"/video/(\d+)", u)
+                if m:
+                    mid = m.group(1)
+                    if id(pg) not in before:
+                        try:
+                            pg.close()
+                        except Exception:
+                            pass
+                    break
+            if not mid:
+                u = self.page.url or ""
+                m = _re.search(r"modal_id=(\d+)", u) or _re.search(r"/video/(\d+)", u)
+                if m:
+                    mid = m.group(1)
+            if not mid:
+                mid = self.page.evaluate(r"""() => {
+                    const v = document.querySelector('video');
+                    if (!v) return '';
+                    const s = v.currentSrc || v.src || '';
+                    const m = s.match(/\/([0-9]{15,})/);
+                    return m ? m[1] : '';
+                }""")
+            log("解析结果 ID=", mid, " URL=", (self.page.url or "")[:70])
+            # 和正常分享卡片一样：故意不按 Esc、不关浮层。
+            # 浮层留着，后面看视频/取评论都在这上面，不会再掉回详情页。
+            log("comment_id: text=%s mid=%s" % (rect.get("text", "")[:40], mid))
+            return {"modal_id": str(mid or ""), "text": str(rect.get("text") or "")}
+        except Exception as e:
+            log("comment_id 失败:", e)
+            return {}
+
+
     def dm_classes(self, name: str = "") -> dict:
         """诊断：列出会话里所有消息元素的类名与文本。"""
         try:

@@ -1,6 +1,6 @@
-﻿"""抖音网页版扫码登录（收编版）：登录态落在 BRIDGE_WORKDIR/profile 里。
+"""抖音网页版扫码登录（收编版）：登录态落在 BRIDGE_WORKDIR/profile 里。
 
-从 login.py 收编而来（本地补丁(bridgebundle_20261203)）：
+从 E:\\douyin_bridge\\login.py 收编而来（本地补丁(bridgebundle_20261203)）：
 - profile / status.json / 日志全部从环境变量 BRIDGE_WORKDIR 推导，
   与 service.py、bridge.py 共用同一工作目录，登录一次全桥复用。
 

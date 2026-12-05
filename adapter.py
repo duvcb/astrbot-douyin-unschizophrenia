@@ -1,6 +1,6 @@
 """抖音私信平台适配器。
 
-把内置桥（bridgepkg/service.py）暴露的私信能力，包装成
+把本地 Playwright 桥（E:\\douyin_bridge\\service.py）暴露的私信能力，包装成
 AstrBot 的正式平台。这样抖音私信会走完整 pipeline：人设、历史、长期记忆、
 工具、主动消息，全部和 QQ 一致。
 
@@ -280,8 +280,8 @@ class DouyinPlatform(Platform):
         self._seen_texts = {}
         # 本地补丁(dmseen_20261203)：已看视频卡片从磁盘恢复，插件重载/桥重启不重投
         self._seen_ids = self._seen_load()
-        # 聚合缓冲回 __init__（agginfix_20261205）：dmseen 补丁插入时把这三行
-        # 挤进了 _seen_save 尾部，普通文字私信先到就 AttributeError
+        # 本地补丁(agginfix_20261205)：聚合缓冲回 __init__——dmseen 补丁插入时
+        # 把这三行挤进了 _seen_save 尾部，普通文字私信先到就 AttributeError
         self._agg_buf = []
         self._agg_images = []
         self._agg_task = None
@@ -409,6 +409,21 @@ class DouyinPlatform(Platform):
                     )
                     self._recent_emit = []
                     await asyncio.sleep(300)
+                # 先看这一批里有没有视频/转发评论卡片：有就先关闸。卡片取 id 要 6 秒左右，
+                # 排在它前面的文字 4 秒到点就会先投出去（就是"话没并进视频"的那种情况）。
+                self._batch_pre_hold = False
+                self._watch_in_batch = False
+                if not getattr(self, "_holding", False):
+                    for _ev in events:
+                        if _ev.get("isMine"):
+                            continue
+                        _t = str(_ev.get("text") or "")
+                        if _t.startswith(("［视频］", "[视频]")) or (
+                            "来自视频" in _t or "来自图文" in _t
+                        ):
+                            self._batch_pre_hold = True
+                            self._holding = True
+                            break
                 for ev in events:
                     text = str(ev.get("text") or "").strip()
                     images = ev.get("images") or []
@@ -428,8 +443,76 @@ class DouyinPlatform(Platform):
                         continue
                     if text and text == self._last_sent:
                         continue
+                    if str(ev.get("kind") or "") == "quote_video":
+                        # 引用的视频：点开取一次标题（桥里静音、10 分钟内同一句不重复点）
+                        _qtitle = await self._quote_video_title(
+                            str(ev.get("qimg") or "")
+                        )
+                        _qmsg = (
+                            f"（他引用了你转的一条视频：《{_qtitle}》）"
+                            if _qtitle
+                            else "（他引用了你转的一条视频，标题没取到）"
+                        )
+                        self._recent_emit.append(now_ts)
+                        self._flush_now()
+                        self._emit(self._tag(_qmsg))
+                        continue
                     now_seen = time.time()
+                    video_url = str(ev.get("video_url") or "").strip()
                     is_share = text.startswith("［视频］") or text.startswith("[视频]")
+                    _note = ""
+                    # 转发评论：卡片里没有视频 ID，点开它取（与点开转发卡片同一路子）。
+                    # 取到后只做两件事——填 video_url、让 is_share 成立；
+                    # 后面的开关判断、24 小时去重、_seen_ids 落盘、观看投递，
+                    # 全部复用"转来的视频"那条分支，不另起一套。
+                    if not is_share and ("来自视频" in text or "来自图文" in text):
+                        # 同一张卡片会先按占位、后按真实内容各上报一次；重复的那次
+                        # 不要再点开浮层（点了就是"浮层被重新点一下"）
+                        _sig = ""
+                        for _sep in ("来自视频", "来自图文"):
+                            if _sep in text:
+                                _sig = text.split(_sep, 1)[1].strip()[:40]
+                                break
+                        _last_sig, _last_at = getattr(
+                            self, "_last_ccard", ("", 0.0)
+                        )
+                        if _sig and _sig == _last_sig and now_seen - _last_at < 120:
+                            logger.info(
+                                "[douyin-platform] 同一张评论卡片重复上报，跳过：%s",
+                                _sig[:20],
+                            )
+                            continue
+                        try:
+                            _cdata = await asyncio.to_thread(
+                                _http_get,
+                                self.base
+                                + "/dm/comment_id?name="
+                                + urllib.parse.quote(self.target_name),
+                                timeout=150,
+                            )
+                            _cmid = str((_cdata or {}).get("modal_id") or "")
+                            _card_text = str((_cdata or {}).get("text") or "")
+                        except Exception as e:
+                            _cmid = ""
+                            logger.info("[douyin-platform] 取评论所属视频失败：%s", e)
+                        if _cmid:
+                            self._last_ccard = (_sig, now_seen)
+                            video_url = "https://www.douyin.com/video/" + _cmid
+                            is_share = True
+                            _src = _card_text or text
+                            if "的评论" in _src:
+                                _note = _src.split("的评论", 1)[1]
+                                for _sep in ("来自视频", "来自图文"):
+                                    if _sep in _note:
+                                        _note = _note.split(_sep, 1)[0]
+                                        break
+                                _note = _note.strip()
+                                if _note == "当前评论不可见":
+                                    _note = ""
+                        else:
+                            logger.info(
+                                "[douyin-platform] 转发评论没解析出视频，按普通消息处理"
+                            )
                     # 命令不参与文本去重：重复发同一条命令必须能再次触发
                     is_cmd_msg = (not is_share) and self._is_command(text)
                     if not is_share and not is_cmd_msg:
@@ -444,9 +527,21 @@ class DouyinPlatform(Platform):
                                 self._seen_texts = {
                                     k: v for k, v in self._seen_texts.items() if v > cutoff
                                 }
-                    video_url = str(ev.get("video_url") or "").strip()
                     if is_share and not video_url and _plugin_cfg().get("auto_watch_shares", True):
                         # 卡片里没有链接，点开解析一下视频 ID
+                        # 本地补丁(vcard_dedupe_20261205)：点之前先按「文本+封面路径」去重。
+                        # 桥偶尔会把同一张卡片报两遍，去掉查询串后的封面路径一样就是同一张，
+                        # 同一作者的两条不同视频封面不同，不会被误吞。
+                        _vkey = text
+                        if images:
+                            _vkey += "|" + str(images[0]).split("?")[0]
+                        _vlast_key, _vlast_at = getattr(self, "_last_vcard", ("", 0.0))
+                        if _vkey == _vlast_key and now_seen - _vlast_at < 30:
+                            logger.info(
+                                "[douyin-platform] 同一张视频卡片重复上报，跳过点击：%s",
+                                text[:20],
+                            )
+                            continue
                         author = text.replace("［视频］", "").replace("[视频]", "").strip()
                         try:
                             data = await asyncio.to_thread(
@@ -457,6 +552,8 @@ class DouyinPlatform(Platform):
                             video_url = "https://www.douyin.com/video/" + str(
                                 data.get("modal_id") or ""
                             ) if data.get("modal_id") else ""
+                            if video_url:
+                                self._last_vcard = (_vkey, now_seen)
                         except Exception as e:
                             logger.info("[douyin-platform] 解析卡片失败：%s", e)
                     if is_share and video_url and _plugin_cfg().get("auto_watch_shares", True):
@@ -477,11 +574,14 @@ class DouyinPlatform(Platform):
                             self._seen_save()
                         if video_url not in self._watching:
                             self._watching.add(video_url)
+                            self._watch_in_batch = True
                             # 先关闸：缓冲里还没投出去的文字也一起等，
                             # 否则"文字比视频卡片早到一两秒"时会先回文字
                             self._holding = True
                             asyncio.create_task(
-                                self._emit_after_watch(text, video_url, images)
+                                self._emit_after_watch(
+                                    text, video_url, images, note=_note
+                                )
                             )
                         continue
                     # 普通消息里带了抖音链接：当成作品看待（图文作品只能靠链接）
@@ -533,7 +633,9 @@ class DouyinPlatform(Platform):
                     # 视频还在分析：先攒着，不投给她（否则她会先回文字、后回视频）
                     if getattr(self, "_holding", False):
                         self._agg_buf.append(text)
-                        self._agg_images = images
+                        self._agg_images = list(
+                            dict.fromkeys(list(self._agg_images or []) + list(images or []))
+                        )
                         if self._agg_task and not self._agg_task.done():
                             self._agg_task.cancel()
                         self._agg_task = None
@@ -543,7 +645,9 @@ class DouyinPlatform(Platform):
                         continue
                     # 普通文本：先进缓冲，4 秒内连发的合并成一条
                     self._agg_buf.append(text)
-                    self._agg_images = images
+                    self._agg_images = list(
+                        dict.fromkeys(list(self._agg_images or []) + list(images or []))
+                    )
                     if self._agg_task and not self._agg_task.done():
                         self._agg_task.cancel()
                     self._agg_task = asyncio.create_task(self._flush_agg())
@@ -558,6 +662,19 @@ class DouyinPlatform(Platform):
                         self._fail_count,
                         e,
                     )
+            finally:
+                # 这一批没真的排上观看（取不到 id / 被去重 / 抛错）：放开闸门，
+                # 把攒着的文字照常投出去，不能一直卡着
+                if getattr(self, "_batch_pre_hold", False) and not getattr(
+                    self, "_watch_in_batch", False
+                ):
+                    self._holding = False
+                    try:
+                        self._flush_now()
+                    except Exception:
+                        pass
+                self._batch_pre_hold = False
+                self._watch_in_batch = False
 
     COMMAND_WORDS = ("切工作", "切日常", "当前模式", "工作模式", "日常模式",
                      "合并上下文", "取消合并", "上下文状态")
@@ -597,6 +714,29 @@ class DouyinPlatform(Platform):
             return
         self._flush_now()
 
+    async def _quote_video_title(self, qimg: str = "") -> str:
+        """点开被引用的那条视频取标题；不做缓存（缓存会把错标题重复十分钟）。"""
+        title = ""
+        logger.info(
+            "[douyin-platform] 取引用视频标题：qimg=%s", (qimg or "")[:60] or "（空）"
+        )
+        try:
+            data = await asyncio.to_thread(
+                _http_get,
+                self.base
+                + "/dm/quote_title?name="
+                + urllib.parse.quote(self.target_name)
+                + "&qimg="
+                + urllib.parse.quote(qimg or ""),
+                timeout=150,
+            )
+            title = str((data or {}).get("title") or "").strip()
+            if not title:
+                logger.info("[douyin-platform] 引用视频标题没取到")
+        except Exception as e:
+            logger.info("[douyin-platform] 取引用视频标题失败：%s", e)
+        return title
+
     def _take_pending_text(self) -> str:
         """取走还没投出去的文字缓冲，交给视频事件合并成一条。"""
         if not self._agg_buf:
@@ -623,7 +763,7 @@ class DouyinPlatform(Platform):
         images = getattr(self, "_agg_images", []) or []
         self._agg_buf = []
         self._agg_images = []
-        if not merged:
+        if not merged and not images:
             return
         import time as _t
 
@@ -632,7 +772,9 @@ class DouyinPlatform(Platform):
         logger.info("[douyin-platform] 合并发送：%s", merged[:40])
         self._emit(self._tag(merged), images)
 
-    async def _emit_after_watch(self, text: str, video_url: str, images: list) -> None:
+    async def _emit_after_watch(
+        self, text: str, video_url: str, images: list, note: str = ""
+    ) -> None:
         """看完视频再发事件（后台跑，不阻塞轮询）。"""
         try:
             author = text.replace("［视频］", "").replace("[视频]", "").strip()
@@ -732,6 +874,8 @@ class DouyinPlatform(Platform):
                 if title_line:
                     text = text + "\n标题：" + title_line[:60]
                 text = text + "\n视频内容：" + (desc or raw[:500])
+                if note:
+                    text = text + "\n他转的评论：" + note[:200]
                 if asr:
                     text = text + "\n音频的文字：" + asr
             else:
@@ -760,6 +904,9 @@ class DouyinPlatform(Platform):
                         "视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，"
                         "每张按时间顺序从左到右、从上到下）" % len(_sheets)
                     )
+                if note:
+                    # look 模式不转述，但"他转的评论"必须留着——否则她不知道转的是哪条评论
+                    _parts.append("他转的评论：" + note[:200])
                 text = "\n".join(_parts)
                 _img = list(_sheets)
             # 评论区已经在上一步取过了，这里只负责拼出来。
@@ -825,7 +972,7 @@ class DouyinPlatform(Platform):
         msg.timestamp = int(time.time())
 
         event = DouyinMessageEvent(
-            message_str=text,
+            message_str=msg.message_str,
             message_obj=msg,
             platform_meta=self._meta,
             session_id=self.user_id,

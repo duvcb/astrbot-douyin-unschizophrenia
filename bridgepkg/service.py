@@ -1,6 +1,6 @@
 """抖音桥常驻服务（收编版）：本地 HTTP 接口，供插件调用。
 
-从独立的旧版 service.py 收编而来（本地补丁(bridgebundle_20261203)）：
+从 E:\\douyin_bridge\\service.py 收编而来（本地补丁(bridgebundle_20261203)）：
 - 工作目录从环境变量 BRIDGE_WORKDIR 读，默认落在插件目录旁的 bridge_workdir/
   （profile、日志、status.json 都在那里）；不再写死 E 盘。
 - 端口从 BRIDGE_PORT 读（默认 9003）；插件拉起时按面板 bridge_url 的端口传。
@@ -178,6 +178,15 @@ class Handler(BaseHTTPRequestHandler):
                 name = q.get("name", [""])[0]
                 return self._json({"items": State.bridge.dm_inspect(name, 12)})
 
+            if path == "/dm/quote_title":
+                name = q.get("name", [""])[0]
+                qimg = q.get("qimg", [""])[0]
+                return self._json(State.bridge.dm_quote_title(name, qimg))
+
+            if path == "/dm/comment_id":
+                name = q.get("name", [""])[0]
+                title = q.get("title", [""])[0]
+                return self._json(State.bridge.dm_comment_video_id(name, title) or {})
             if path == "/dm/debug":
                 name = q.get("name", [""])[0]
                 return self._json(State.bridge.dm_watch_state(name))
@@ -310,7 +319,14 @@ class Handler(BaseHTTPRequestHandler):
                 mid = str(payload.get("modal_id") or "")
                 if not target:
                     return self._json({"error": "target required"}, 400)
-                return self._json(State.bridge.share(target=target, title=title, modal_id=mid))
+                return self._json(
+                    State.bridge.share(
+                        target=target,
+                        title=title,
+                        modal_id=mid,
+                        like=bool(payload.get("like", True)),
+                    )
+                )
 
             self._json({"error": "not found"}, 404)
         except Exception as e:

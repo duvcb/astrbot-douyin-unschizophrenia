@@ -205,9 +205,9 @@ class DouyinControl(Star):
             self._ensure_tasks()
         except Exception as e:
             logger.warning("[douyin] 启动后台任务失败：%s", e)
-        # 本地补丁(idty_20261204)：核心补丁(share430) 整体退役——身份统一方案下
-        # 抖音事件生来带着绑定身份 umo，核心的归属校验天然全过，不再需要改核心。
-        # （发布版不再携带 core_patch.py；已打过补丁的旧安装也不受影响。）
+        # 本地补丁(cpretire_20261204)：核心补丁(share430)整体退役——核心已恢复原版
+        # （5 处精确反向撤销，detect 复核全 stock），身份统一方案不再需要改核心；
+        # 本文件不再引用 core_patch.py（文件已删），插件重载不会自动重打。
         # 共享上下文：插件加载时校准一次（工作模式会自己跳过）
         if self.shared is not None:
             try:
@@ -544,7 +544,10 @@ class DouyinControl(Star):
 
         return True, "ok"
 
-    def can_like(self) -> tuple[bool, str]:
+    def can_like(self, manual: bool = False) -> tuple[bool, str]:
+        # 本地补丁(nosharegate_20261205)：手动点赞不拦
+        if manual:
+            return True, "ok"
         if not self.cfg_bool("like_on_share"):
             return False, "分享时顺便点赞=关"
         # 本地补丁(likebind_20261203)：点赞与转发绑定——不再单独配条数，
@@ -560,6 +563,16 @@ class DouyinControl(Star):
         return True, "ok"
 
     # ---------------- 状态文本 ----------------
+
+    def _share_manual(self) -> bool:
+        """本地补丁(nosharegate_20261205)：这一下转发/点赞/转评论算不算「手动」。
+
+        手动来的（你发的命令、聊天里让她转、手动刷那轮里她转）：不拦。
+        后台时间表自己跑的那轮（`_material_mode` 且非手动）才守额度。
+        """
+        if bool(getattr(self, "_round_manual", False)):
+            return True
+        return not bool(getattr(self, "_material_mode", False))
 
     def _token_align_text(self) -> str:
         s = self._platform_tokens()
@@ -614,13 +627,16 @@ class DouyinControl(Star):
             return
         yield event.plain_result("开始刷了，大概需要 1-2 分钟…")
         try:
-            await self._browse_session()
+            done_now = await self._browse_session(manual=True)
         except Exception as e:
             yield event.plain_result(f"刷失败了：{e}")
             return
         ledger = self.load_ledger()
+        # 本地补丁(roundreport_20261205)：连轮数一起报——以前只有条数，看不出跑了几轮，
+        # 空转那几轮也看不出来（今日累计条数是全天数，不是这一轮的）。
         yield event.plain_result(
-            f"刷完了。今日累计：{ledger['browse']['videos']} 条，"
+            f"刷完了。本轮 {int(done_now or 0)} 条；"
+            f"今日 {ledger['browse']['videos']} 条 / {int(ledger.get('sessions_today', 0) or 0)} 轮，"
             f"转发 {ledger['share']['count']} 次，点赞 {ledger['like']['count']} 次"
         )
 
@@ -960,7 +976,7 @@ class DouyinControl(Star):
 
         async def _run():
             try:
-                await self._browse_session()
+                await self._browse_session(manual=True)
                 logger.info("[douyin] 她触发的自主刷跑完了")
             except Exception as e:
                 logger.warning("[douyin] 她触发的自主刷失败：%s", e)
@@ -1031,7 +1047,7 @@ class DouyinControl(Star):
         Args:
             title(string): 视频标题，必须是 douyin_browse 返回的那一条
         """
-        ok, reason = self.can_like()
+        ok, reason = self.can_like(manual=self._share_manual())
         if not ok:
             return f"不能点赞：{reason}"
         try:
@@ -1214,6 +1230,9 @@ class DouyinControl(Star):
             return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
         if not self.cfg_bool("comment_share_enabled"):
             return "评论转发已在设置里关掉了，只转视频本体就行。"
+        _ok, _why = self.can_share(manual=self._share_manual())
+        if not _ok:
+            return f"不能分享：{_why}"
         target_name = str(self.cfg("share_target_name") or "").strip() or str(
             self.cfg("douyin_user_id") or ""
         ).strip()
@@ -1254,7 +1273,7 @@ class DouyinControl(Star):
             self.cfg("douyin_user_id") or ""
         ).strip()
         material_mode = bool(getattr(self, "_material_mode", False))
-        ok, reason_txt = self.can_share(manual=not material_mode)
+        ok, reason_txt = self.can_share(manual=self._share_manual())
         if not ok:
             return f"不能分享：{reason_txt}"
         mid = self._material_mid_for(title) if material_mode else ""
@@ -1275,8 +1294,15 @@ class DouyinControl(Star):
             )
 
         try:
+            _like_ok, _ = self.can_like(manual=self._share_manual())
             data = await self._bridge_post(
-                "/share", {"target": target_name, "title": title, "modal_id": mid}
+                "/share",
+                {
+                    "target": target_name,
+                    "title": title,
+                    "modal_id": mid,
+                    "like": _like_ok,
+                },
             )
         except Exception as e:
             return f"分享失败：{e}"
@@ -1625,7 +1651,10 @@ class DouyinControl(Star):
             except Exception:
                 continue
 
-    async def _browse_session(self):
+    async def _browse_session(self, manual: bool = False):
+        # 本地补丁(nosharegate_20261205)：手动点「刷」吃 2 条、不看每日额度；
+        # 分享额度也不拦这轮（手动转发/点赞/转评论一律不拦，自主那轮才守额度）
+        self._round_manual = bool(manual)
         # 本地补丁(browse_now_20261129)：定时表、管理员命令、她自己的工具
         # 都可能触发，同一时间只允许跑一轮（一轮通常 1-2 分钟）。
         _now = time.time()
@@ -1641,9 +1670,13 @@ class DouyinControl(Star):
         sessions_done = int(ledger.get("sessions_today", 0) or 0)
         rounds_left = max(1, sessions_total - sessions_done)
         # 按剩余额度与剩余轮次均分，不再写死每次五条
-        limit = max(1, min(remain, (remain + rounds_left - 1) // rounds_left))
-        if limit <= 0:
-            return
+        if manual:
+            # 本地补丁(nosharegate_20261205)：手动那轮不吃每日条数额度，一次 2 条
+            limit = 2
+        else:
+            limit = max(1, min(remain, (remain + rounds_left - 1) // rounds_left))
+            if limit <= 0:
+                return
         data = await self._bridge_get(f"/feed?n={limit}")
         items = data.get("items") or []
         if not items:
@@ -1655,13 +1688,16 @@ class DouyinControl(Star):
         ledger["sessions_today"] = int(ledger.get("sessions_today", 0)) + 1
         self.save_ledger(ledger)
 
-        if not str(self.cfg("douyin_user_id") or "").strip():
-            logger.info("[douyin] 没设置你的抖音号（面板⑧），本轮不刷")
-            return
-        ok, why = self.can_share()
-        if not ok:
-            logger.info("[douyin] 不转发：%s", why)
-            return
+        # 本地补丁(nosharegate_20261205)：时间表那轮照旧受转发/转评论额度拦（满了就不刷），
+        # 手动那轮完全不看额度。
+        if not manual:
+            if not str(self.cfg("douyin_user_id") or "").strip():
+                logger.info("[douyin] 没设置你的抖音号（面板⑧），本轮不刷")
+                return
+            share_ok, why = self.can_share()
+            if not share_ok:
+                logger.info("[douyin] 不转发：%s，本轮不刷", why)
+                return
 
         timeout = int(self.cfg("browse_material_timeout") or 120)
         self._material_mode = True
@@ -1749,6 +1785,8 @@ class DouyinControl(Star):
                 logger.info("[douyin] 回推荐流失败：%s", e)
 
         logger.info("[douyin] 本轮逐条看完 %d 条（feed %d 条）", done, len(items))
+        # 本地补丁(roundreport_20261205)：把本轮条数交回调用方，命令行要连轮数一起报
+        return int(done)
 
     # ---------------- 让自主转发进记忆 ----------------
 
@@ -2010,12 +2048,6 @@ class DouyinControl(Star):
             except Exception:
                 pass
         self._sched_task = None
-        # 本地补丁(dycleanup_20261204)：卸载/重载时停掉清理循环
-        if getattr(self, "_cleanup", None) is not None:
-            try:
-                await self._cleanup.stop()
-            except Exception:
-                pass
 
 
 

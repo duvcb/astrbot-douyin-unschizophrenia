@@ -1,3 +1,7 @@
 # AstrBot 会随插件安装这些依赖到运行环境
 playwright>=1.44
 Pillow>=10.0
+# 插件自带的抖音解析器（dycore）需要
+httpx>=0.27
+msgspec>=0.18
+gmssl>=3.2

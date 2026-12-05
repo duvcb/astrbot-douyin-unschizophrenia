@@ -69,8 +69,8 @@
   },
   "dm_reply_enabled": {
     "type": "bool",
-    "description": "③ 私信｜收到私信自动回复",
-    "hint": "总开关。关闭后不发送任何回复。",
+    "description": "③ 私信｜她主动发私信（工具）",
+    "hint": "只管「她主动发私信」这条路径（douyin_dm_send 工具）：关闭后它会被拦住；别人发来的私信仍会正常回复。按人控制见下一项 dm_allow_list，同样只管主动发送。",
     "default": true
   },
   "dm_allow_list": {
@@ -94,12 +94,12 @@
   "view_mode": {
     "type": "string",
     "description": "⑤ 看视频｜看作品的方式",
-    "hint": "对自主刷、转来的视频、QQ 链接、图文全部生效。describe（推荐）= 视觉模型转述成文字进对话，不发图；look（不推荐）= 抽帧拼图/配图直接发进对话让她自己看，不转述。",
+    "hint": "对自主刷、转来的视频、QQ 链接、图文全部生效。describe= 视觉模型转述成文字进对话，不发图；look（必须搭配astrna的图片历史清理）= 抽帧拼图/配图直接发进对话让她自己看，不转述。",
     "options": [
       "describe",
       "look"
     ],
-    "default": "look"
+    "default": "describe"
   },
   "comments_fetch_count": {
     "type": "int",
