@@ -9,13 +9,13 @@
     "type": "int",
     "description": "① 自主刷｜每天最多刷几条",
     "hint": "硬上限，不是任务量。0 表示不刷。",
-    "default": 50
+    "default": 20
   },
   "daily_sessions": {
     "type": "int",
     "description": "① 自主刷｜每天分几次",
     "hint": "会把每次的条数尽量均分，时间随机分配。",
-    "default": 5
+    "default": 10
   },
   "session_gap_minutes": {
     "type": "int",
