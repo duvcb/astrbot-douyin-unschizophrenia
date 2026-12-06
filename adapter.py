@@ -33,6 +33,12 @@ from astrbot.core.platform.register import platform_cls_map, register_platform_a
 import importlib.util as _ilu_s
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# 本地补丁(pluginname_20261206)：插件名按安装目录名取，配置/数据目录都跟着它走
+_PLUGIN = os.path.basename(_HERE)
+_PLUGIN_CFG_NAME = _PLUGIN + "_config.json"
+_PLUGIN_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(_HERE)), "plugin_data", _PLUGIN
+)
 _sp_s = os.path.join(_HERE, "douyin_control_shared.py")
 _spec_s = _ilu_s.spec_from_file_location("douyin_control_shared_adapter", _sp_s)
 _mod_s = _ilu_s.module_from_spec(_spec_s)
@@ -85,7 +91,7 @@ def _plugin_cfg() -> dict:
     path = os.path.join(
         os.path.dirname(os.path.dirname(_HERE)),
         "config",
-        "astrbot_plugin_douyin_control_config.json",
+        _PLUGIN_CFG_NAME,
     )
     try:
         mtime = os.path.getmtime(path)
@@ -130,7 +136,7 @@ def _watch_video(url: str, view: str = "describe") -> dict:
         _data_dir = os.path.join(
             os.path.dirname(os.path.dirname(_HERE)),
             "plugin_data",
-            "astrbot_plugin_douyin_control",
+            _PLUGIN,
         )
         _slot = "dm_" + str(url or "").rstrip("/").rsplit("/", 1)[-1][:24]
         _slot = "".join(c if (c.isalnum() or c in "._-") else "_" for c in _slot)
@@ -292,7 +298,7 @@ class DouyinPlatform(Platform):
         return os.path.join(
             os.path.dirname(os.path.dirname(_HERE)),
             "plugin_data",
-            "astrbot_plugin_douyin_control",
+            _PLUGIN,
             "dm_seen.json",
         )
 

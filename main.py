@@ -49,7 +49,7 @@ try:
     _ap = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "adapter.py")
     if _os.path.isfile(_ap):
         _spec = _ilu.spec_from_file_location(
-            "astrbot_plugin_douyin_control_adapter", _ap
+            "douyin_control_adapter", _ap
         )
         _mod = _ilu.module_from_spec(_spec)
         _spec.loader.exec_module(_mod)
@@ -66,7 +66,7 @@ try:
     _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared_context.py")
     if os.path.isfile(_sp):
         _spec2 = _ilu2.spec_from_file_location(
-            "astrbot_plugin_douyin_control_sharedctx", _sp
+            "douyin_control_sharedctx", _sp
         )
         _m2 = _ilu2.module_from_spec(_spec2)
         _spec2.loader.exec_module(_m2)
@@ -81,7 +81,7 @@ try:
     _sp3 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "douyin_cleanup.py")
     if os.path.isfile(_sp3):
         _spec3 = _ilu2.spec_from_file_location(
-            "astrbot_plugin_douyin_control_cleanup", _sp3
+            "douyin_control_cleanup", _sp3
         )
         _m3 = _ilu2.module_from_spec(_spec3)
         _spec3.loader.exec_module(_m3)
@@ -92,8 +92,11 @@ except Exception as _e3:
 
 _VV_MT = {"mtime": 0.0}
 
-PLUGIN_NAME = "astrbot_plugin_douyin_control"
-VERSION = "1.2.8"
+# 本地补丁(pluginname_20261206)：插件名按安装目录名取，不写死——
+# 注册名、StarTools 数据目录、配置文件都跟着它走；打包版目录是
+# astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
+PLUGIN_NAME = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
+VERSION = "1.2.9"
 
 DEFAULTS = {
     "comment_share_enabled": True,

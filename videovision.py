@@ -23,6 +23,10 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.dirname(os.path.dirname(HERE))  # .../core/data
+# 本地补丁(pluginname_20261206)：插件名按安装目录名取，不写死——
+# 打包版目录叫 astrbot_douyin_unschizophrenia，写死会读错配置、写错数据目录。
+PLUGIN_NAME = os.path.basename(HERE)
+PLUGIN_CFG_NAME = PLUGIN_NAME + "_config.json"
 TOOLS = os.path.join(DATA, "tools")
 BILI_CFG = os.path.join(
     DATA, "config", "astrbot_plugin_bilibili_ai_bot_config.json"
@@ -30,7 +34,7 @@ BILI_CFG = os.path.join(
 # 本地副本优先：这样删掉 B 站插件也不影响这里的看视频能力
 LOCAL_VISION_CFG = os.path.join(HERE, "vision_config.json")
 # 调试日志写到插件数据目录（不污染插件安装目录）
-_VLOG_DIR = os.path.join(DATA, "plugin_data", "astrbot_plugin_douyin_control")
+_VLOG_DIR = os.path.join(DATA, "plugin_data", PLUGIN_NAME)
 
 # 本地补丁(visiongate_20261203)：转述首要/兜底模型全部来自面板配置，
 # 不再有任何写死的内置默认（原 PRIMARY_/FALLBACK_/DEFAULT_ 常量已退役）。
@@ -107,7 +111,7 @@ def _plugin_model_cfg(key: str) -> dict:
     """
     try:
         path = os.path.join(
-            DATA, "config", "astrbot_plugin_douyin_control_config.json"
+            DATA, "config", PLUGIN_CFG_NAME
         )
         with open(path, encoding="utf-8-sig") as f:
             conf = json.load(f)
@@ -214,7 +218,7 @@ def _tools():
 
 # ---------------- ffmpeg 自给自足（本地补丁(ffauto_20261203)） ----------------
 
-FF_DIR = os.path.join(DATA, "plugin_data", "astrbot_plugin_douyin_control", "ffmpeg")
+FF_DIR = os.path.join(DATA, "plugin_data", PLUGIN_NAME, "ffmpeg")
 _FF_CACHE = {"path": "", "checked": 0.0}
 
 
@@ -224,7 +228,7 @@ def _cfg_str(key: str) -> str:
 
     try:
         with open(
-            os.path.join(DATA, "config", "astrbot_plugin_douyin_control_config.json"),
+            os.path.join(DATA, "config", PLUGIN_CFG_NAME),
             encoding="utf-8-sig",
         ) as f:
             return str((_json.load(f) or {}).get(key) or "").strip()
@@ -354,7 +358,7 @@ def _bridge_base() -> str:
     """桥地址：读插件配置，读不到用默认值。"""
     import json as _json
 
-    path = os.path.join(DATA, "config", "astrbot_plugin_douyin_control_config.json")
+    path = os.path.join(DATA, "config", PLUGIN_CFG_NAME)
     try:
         with open(path, encoding="utf-8-sig") as f:
             cfg = _json.load(f)
@@ -1004,7 +1008,7 @@ def _stt_cfg() -> dict:
     """
     try:
         path = os.path.join(
-            DATA, "config", "astrbot_plugin_douyin_control_config.json"
+            DATA, "config", PLUGIN_CFG_NAME
         )
         with open(path, encoding="utf-8-sig") as f:
             raw = str(json.load(f).get("stt_model") or "").strip().replace("／", "/")

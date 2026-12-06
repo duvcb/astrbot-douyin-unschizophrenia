@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     pass
 
-PLUGIN_NAME = "astrbot_plugin_douyin_control"
+# 本地补丁(pluginname_20261206)：插件名按安装目录名取（本文件位于
+# <插件目录>/dycore/common/paths.py），不写死——打包版目录是
+# astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
+PLUGIN_NAME = Path(__file__).resolve().parents[2].name
 
 # 路径缓存
 _data_dir: Path | None = None
