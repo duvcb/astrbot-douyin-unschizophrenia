@@ -93,7 +93,7 @@ except Exception as _e3:
 _VV_MT = {"mtime": 0.0}
 
 PLUGIN_NAME = "astrbot_plugin_douyin_control"
-VERSION = "1.2.7"
+VERSION = "1.2.8"
 
 DEFAULTS = {
     "comment_share_enabled": True,
@@ -1381,6 +1381,126 @@ class DouyinControl(Star):
         """给 QQ 侧消息加【QQ】前缀；其它平台原样放行。"""
         if self.shared is not None:
             self.shared.tag(event)
+
+    # ---------------- 外部平台直接发来的视频文件 ----------------
+
+    _VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".flv", ".wmv")
+
+    @staticmethod
+    def _uri_to_path(raw: str) -> str:
+        """file:// 转本地路径；其它原样返回。"""
+        if not raw:
+            return ""
+        if not raw.lower().startswith("file://"):
+            return raw
+        try:
+            from urllib.parse import unquote, urlparse
+            from urllib.request import url2pathname
+
+            return url2pathname(unquote(urlparse(raw).path))
+        except Exception:
+            return ""
+
+    def _incoming_video_path(self, event: AstrMessageEvent) -> str:
+        """从消息链里找出可直接读的视频文件路径（QQ 等平台直接发来的文件）。"""
+        try:
+            from astrbot.api.message_components import File as _File
+            from astrbot.api.message_components import Video as _Video
+        except Exception:
+            return ""
+        for comp in event.get_messages() or []:
+            path = ""
+            try:
+                if isinstance(comp, _Video):
+                    path = str(getattr(comp, "path", "") or "")
+                    if not (path and os.path.isfile(path)):
+                        path = self._uri_to_path(str(getattr(comp, "file", "") or ""))
+                elif isinstance(comp, _File):
+                    try:
+                        path = str(comp.file or "")  # 属性：file:// 转路径，有 url 会下载
+                    except Exception:
+                        path = str(getattr(comp, "file_", "") or "")
+                else:
+                    continue
+            except Exception:
+                continue
+            if not path or not os.path.isfile(path):
+                continue
+            if os.path.splitext(path)[1].lower() not in self._VIDEO_EXTS:
+                continue
+            return path
+        return ""
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def _on_external_video(self, event: AstrMessageEvent):
+        """QQ 等平台直接发来的视频文件：走抖音同一条抽帧/转述/转写管线。
+
+        本地补丁(qqvideo_20261206)：以前这类文件插件不管，她只能自己用 python
+        去 temp 翻文件、抽几张图看；这里统一接管，再把结果写回这条消息。
+        """
+        try:
+            if str(event.get_platform_name() or "") == "douyin":
+                return
+            path = self._incoming_video_path(event)
+        except Exception as e:
+            logger.warning("[douyin] 外部视频检测失败：%s", e)
+            return
+        if not path:
+            return
+        try:
+            size = os.path.getsize(path)
+        except Exception:
+            size = 0
+        if size <= 0 or size > 300 * 1024 * 1024:
+            logger.warning("[douyin] 外部视频大小异常（%s 字节），跳过：%s", size, path)
+            return
+
+        view = _norm_view(self.cfg("view_mode"))
+        logger.info(
+            "[douyin] 收到外部视频（%.1f MB），按 %s 模式看：%s",
+            size / 1048576.0,
+            view,
+            os.path.basename(path),
+        )
+        try:
+            res = await self._watch_url(path, view=view)
+        except Exception as e:
+            logger.warning("[douyin] 外部视频看不了：%s", e)
+            return
+
+        raw = res.get("raw") or {}
+        desc = " ".join(
+            str(d).strip() for d in (raw.get("descriptions") or []) if str(d).strip()
+        )
+        asr = str(raw.get("transcript") or "").strip()
+        sheets = [p for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
+        if view == "look":
+            desc = ""
+
+        lines = ["【发来视频】"]
+        lines.append(("视频：" + desc) if desc else "视频：")
+        if asr:
+            lines.append("音频的文字：" + asr)
+        card = "\n".join(lines)
+
+        try:
+            from astrbot.api.message_components import Image as _Image
+            from astrbot.api.message_components import Plain as _Plain
+
+            chain = [_Plain(text=card)]
+            for p in sheets:
+                chain.append(_Image.fromFileSystem(str(p)))
+            event.message_obj.message = chain
+            event.message_str = card
+        except Exception as e:
+            logger.warning("[douyin] 外部视频结果写回消息失败：%s", e)
+            return
+        logger.info(
+            "[douyin] 外部视频已并入消息：转述 %d 字，转写 %d 字，拼图 %d 张",
+            len(desc),
+            len(asr),
+            len(sheets),
+        )
 
     @filter.regex(r"^\s*/?(合并上下文)\s*$")
     async def cmd_shared_merge(self, event: AstrMessageEvent):
