@@ -93,7 +93,7 @@ except Exception as _e3:
 _VV_MT = {"mtime": 0.0}
 
 PLUGIN_NAME = "astrbot_plugin_douyin_control"
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 
 DEFAULTS = {
     "comment_share_enabled": True,

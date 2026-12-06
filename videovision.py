@@ -1261,6 +1261,9 @@ ASR_MAX_CHARS = 1500
 
 def _frame_divisor(duration: float) -> float:
     """按总时长决定平均多少秒一帧（本地补丁(frametier_20261205)）。"""
+    if duration <= 14:
+        # 本地补丁(tinyclip_20261206)：14 秒以内 1 秒 2 帧，短片看得更细
+        return 0.5
     if duration < 60:
         # 本地补丁(shortclip_20261205)：一分钟内 1 秒一帧，整条完整覆盖
         return 1
@@ -1281,7 +1284,7 @@ def _frame_divisor(duration: float) -> float:
 def _frames_whole(clip: str, workdir: str, target: int) -> list:
     """整条视频一次抽稠密帧，再按画面变化挑 target 帧：不切段、不设时长上限。
 
-    稠密帧率取 min(2fps, target*3/时长)，保证候选帧至少是目标帧的三倍，
+    稠密帧率取 min(6fps, target*3/时长)，保证候选帧至少是目标帧的三倍，
     权重挑选才有意义；PIL 不可用时退回等间隔取样。
     """
     import glob
@@ -1293,7 +1296,7 @@ def _frames_whole(clip: str, workdir: str, target: int) -> list:
     ffmpeg = _ffmpeg_path()
     if not ffmpeg:
         return []
-    fps = min(2.0, max(0.05, target * 3.0 / duration))
+    fps = min(6.0, max(0.05, target * 3.0 / duration))
     dense_dir = os.path.join(workdir, "dense_whole")
     try:
         os.makedirs(dense_dir, exist_ok=True)
