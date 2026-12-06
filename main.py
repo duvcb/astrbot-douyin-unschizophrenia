@@ -93,12 +93,12 @@ except Exception as _e3:
 _VV_MT = {"mtime": 0.0}
 
 PLUGIN_NAME = "astrbot_plugin_douyin_control"
-VERSION = "1.2.5"
+VERSION = "1.2.6"
 
 DEFAULTS = {
     "comment_share_enabled": True,
-    "daily_max_videos": 50,
-    "daily_sessions": 5,
+    "daily_max_videos": 20,
+    "daily_sessions": 10,
     "session_gap_minutes": 60,
     "active_hours": ["00:00", "24:00"],
     "peak_avoid": True,
