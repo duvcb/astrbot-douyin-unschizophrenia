@@ -316,6 +316,49 @@ class DouyinBridge:
             self.page.wait_for_timeout(300)
         return False
 
+    def _dump_share_panel(self, tag: str) -> None:
+        """分享失败时把面板真实结构打进 steps.log（只读页面，不改任何行为）。"""
+        try:
+            data = self.page.evaluate(r"""() => {
+                const out = {url: location.href, e2e: [], rows: [], panel: false, text: ''};
+                let panel = null;
+                for (const el of Array.from(document.querySelectorAll('div'))) {
+                    const t = (el.innerText || '').trim();
+                    if (!t || t.length > 400) continue;
+                    if (!t.startsWith('分享')) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 300 && r.height > 200) { panel = el; break; }
+                }
+                const root = panel || document.body;
+                const seen = new Set();
+                root.querySelectorAll('[data-e2e]').forEach(el => {
+                    const v = el.getAttribute('data-e2e');
+                    if (v) seen.add(v);
+                });
+                out.e2e = Array.from(seen).slice(0, 60);
+                root.querySelectorAll('div').forEach(el => {
+                    const t = (el.innerText || '').trim();
+                    if (!t || t.length > 60) return;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 120 || r.width > 500) return;
+                    if (r.height < 20 || r.height > 120) return;
+                    out.rows.push({t: t.replace(/\n/g, ' | '), x: Math.round(r.x), y: Math.round(r.y),
+                                   w: Math.round(r.width), h: Math.round(r.height)});
+                });
+                out.rows = out.rows.slice(0, 40);
+                out.panel = !!panel;
+                out.text = (panel ? panel.innerText : document.body.innerText).replace(/\n+/g, ' | ').slice(0, 700);
+                return out;
+            }""")
+            self._log("share: DUMP[%s] panel=%s url=%s" % (tag, data.get("panel"), (data.get("url") or "")[:80]))
+            self._log("share: DUMP[%s] e2e=%s" % (tag, ",".join(data.get("e2e") or [])[:400]))
+            self._log("share: DUMP[%s] text=%s" % (tag, data.get("text") or ""))
+            for r in (data.get("rows") or []):
+                self._log("share: DUMP[%s] row %r @(%s,%s) %sx%s" % (
+                    tag, r.get("t"), r.get("x"), r.get("y"), r.get("w"), r.get("h")))
+        except Exception as e:
+            self._log("share: DUMP[%s] 失败 %s" % (tag, e))
+
     def _open_share_panel(self) -> bool:
         """按优先级逐个试分享图标，唯一且可见才点；面板出现才算成功。"""
         sels = ['[data-e2e="feed-active-video"] [data-e2e="video-player-share"]',
@@ -1878,6 +1921,7 @@ class DouyinBridge:
             self._log("share: data-e2e 找好友出错 %s" % e)
 
         if not clicked:
+            self._dump_share_panel("before-fallback")
             row = self.page.evaluate(r"""(target) => {
             const rows = [];
             document.querySelectorAll('div').forEach(el => {
@@ -1895,6 +1939,7 @@ class DouyinBridge:
             }""", target)
 
             if not row:
+                self._dump_share_panel("fallback-miss")
                 raise RuntimeError("分享列表里没有「%s」，不点" % target)
 
             self._log("share: 走文本兜底，点「%s」这一行" % target)
@@ -1920,6 +1965,8 @@ class DouyinBridge:
         self._log("share: 点给「%s」→ %s（点赞 %s）" % (
             target, {True: "成功", False: "没发出去(not-sent)", None: "状态未知"}[sent],
             "是" if liked else "否"))
+        if sent is not True:
+            self._dump_share_panel("result-%s" % ("not-sent" if sent is False else "unknown"))
         # 转发结束了再收尾：把点出来一直挂着的多余标签（比如作者主页）关掉
         self._close_extra_pages()
         if sent is True:
@@ -1980,14 +2027,106 @@ class DouyinBridge:
         // 读不到就返回空列表，宁可明确失败也不乱点。
         let items = Array.from(document.querySelectorAll('[data-e2e="conversation-item"]'));
         if (!items.length) return [];
+        // 本地补丁(peerid_20261213)：会话行还带 React fiber 里的会话 id 和对方 sec_uid，
+        // 用来按 uid 精确匹配（昵称改名/重名时仍然找得到正确的行）。
+        const fiberFind = (el, want) => {
+            let cur = el;
+            for (let hop = 0; hop <= 3 && cur; hop += 1, cur = cur.parentElement) {
+                let ks = [];
+                try { ks = Object.keys(cur); } catch (e) { ks = []; }
+                for (const k of ks) {
+                    if (k.indexOf('__reactFiber$') !== 0 && k.indexOf('__reactInternalInstance$') !== 0) continue;
+                    let f = cur[k];
+                    for (let d = 0; d <= 3 && f; d += 1, f = f.return) {
+                        const mp = f.memoizedProps;
+                        if (!mp) continue;
+                        if (want === 'conv' && mp.virtualItem && mp.virtualItem.id) return String(mp.virtualItem.id);
+                        if (want === 'sec' && mp.conversation && mp.conversation.toParticipantSecUserId) {
+                            return String(mp.conversation.toParticipantSecUserId);
+                        }
+                    }
+                }
+            }
+            return '';
+        };
         return items.map(el => {
             const r = el.getBoundingClientRect();
             const lines = (el.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
             return {name: lines[0] || "", preview: lines.slice(1, 3).join(' / ').slice(0, 100),
                     x: r.x + r.width / 2, y: r.y + r.height / 2,
-                    w: Math.round(r.width), h: Math.round(r.height)};
+                    w: Math.round(r.width), h: Math.round(r.height),
+                    conv_id: fiberFind(el, 'conv'), peer_sec: fiberFind(el, 'sec')};
         }).filter(x => x.name && x.w > 100);
     }"""
+
+    def _plugin_cfg(self) -> dict:
+        """读插件配置：桥是独立进程，拿不到 AstrBot 的 config 对象。"""
+        # 本地补丁(cfgpath_20261213)：配置在 core/data/config/<插件目录名>_config.json。
+        # live 与打包版目录层级不同，往上找到 plugins 那一层再推，别写死层数。
+        try:
+            cur = os.path.dirname(os.path.abspath(__file__))
+            for _ in range(8):
+                parent = os.path.dirname(cur)
+                if os.path.basename(parent) == "plugins":
+                    data_dir = os.path.dirname(parent)
+                    name = os.path.basename(cur)
+                    path = os.path.join(data_dir, "config", name + "_config.json")
+                    with open(path, encoding="utf-8-sig") as f:
+                        return json.load(f) or {}
+                    break
+                cur = parent
+        except Exception:
+            pass
+        return {}
+
+    PEER_INDEX_JS = r"""() => {
+        const out = {by_unique: {}, by_uid: {}};
+        try {
+            const st = window.userInfoStore && window.userInfoStore.usersInfoMap;
+            const map = st && (st.data_ || st);
+            if (map && typeof map.forEach === 'function') {
+                map.forEach((v, k) => {
+                    const val = (v && (v.value_ || v)) || {};
+                    const rec = {uid: String(val.uid || k || ''),
+                                 uniq: String(val.unique_id || ''),
+                                 nick: String(val.nickname || ''),
+                                 sec: String(val.sec_uid || '')};
+                    if (rec.uid) out.by_uid[rec.uid] = rec;
+                    if (rec.uniq) out.by_unique[rec.uniq.toLowerCase()] = rec;
+                });
+            }
+        } catch (e) {}
+        return out;
+    }"""
+
+    def _resolve_target_uid(self, name: str = "") -> dict:
+        """主人标识（面板里的抖音号 / 数字 uid）→ {uid, sec, nick}；名字只做兜底。"""
+        cfg = self._plugin_cfg()
+        target = str(cfg.get("douyin_user_id") or "").strip()
+        peer_name = str(name or os.environ.get("BRIDGE_PEER", "") or "").strip()
+        # 只有请求的就是配置里那个目标（分享对象/主人）时才用它的 uid，
+        # 否则按传入名字查，免得把别人的会话也打开成主人那条。
+        cfg_name = str(cfg.get("share_target_name") or os.environ.get("BRIDGE_PEER", "") or "").strip()
+        use_cfg_id = bool(target) and (not peer_name or peer_name == cfg_name or peer_name == target)
+        try:
+            idx = self.page.evaluate(self.PEER_INDEX_JS) or {}
+        except Exception:
+            return {}
+        by_uid = idx.get("by_uid") or {}
+        by_unique = idx.get("by_unique") or {}
+        if use_cfg_id:
+            hit = by_unique.get(target.lower()) or by_uid.get(target)
+            if hit:
+                hit = dict(hit)
+                hit["src"] = "cfg"
+                return hit
+        if peer_name:
+            for rec in by_unique.values():
+                if rec.get("nick") == peer_name:
+                    rec = dict(rec)
+                    rec["src"] = "name"
+                    return rec
+        return {}
 
     def _conversations(self, attempts: int = 6) -> list[dict]:
         """打开面板并抓会话列表，带重试（面板刚打开时列表是空的）。"""
@@ -2042,8 +2181,22 @@ class DouyinBridge:
             if in_chat:
                 return True
             convs = self._conversations()
+            # 本地补丁(peerid_20261213)：先按 uid / sec_uid 精确匹配，昵称只做兜底
+            rec = self._resolve_target_uid(name) if convs else {}
+            uid = str((rec or {}).get("uid") or "")
+            sec = str((rec or {}).get("sec") or "")
+            if uid or sec:
+                for c in convs:
+                    parts = str(c.get("conv_id") or "").split(":")
+                    if (uid and uid in parts) or (sec and str(c.get("peer_sec") or "") == sec):
+                        self._log("dm_open: 按 id 命中「%s」(uid=%s, %s)" % (
+                            name, uid or ("sec:" + sec[:12]), (rec or {}).get("src") or "?"))
+                        self.page.mouse.click(c["x"], c["y"])
+                        self.page.wait_for_timeout(1500)
+                        return True
             for c in convs:
                 if name in c["name"]:
+                    self._log("dm_open: 只能按昵称命中「%s」" % name)
                     self.page.mouse.click(c["x"], c["y"])
                     self.page.wait_for_timeout(1500)
                     return True

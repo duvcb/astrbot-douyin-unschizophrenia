@@ -856,6 +856,7 @@ class DouyinPlatform(Platform):
             except Exception as e:
                 logger.info("[douyin-platform] 抓评论失败：%s", e)
 
+            asr = ""  # 本地补丁(asrlook_20261208)：look 重建 text 时也要用
             if info and info.get("text"):
                 raw = str(info["text"])
                 desc_chunks: list[str] = []
@@ -913,6 +914,9 @@ class DouyinPlatform(Platform):
                 if note:
                     # look 模式不转述，但"他转的评论"必须留着——否则她不知道转的是哪条评论
                     _parts.append("他转的评论：" + note[:200])
+                # 本地补丁(asrlook_20261208)：look 模式重建 text 时把台词也带上
+                if asr:
+                    _parts.append("音频的文字：" + asr)
                 text = "\n".join(_parts)
                 _img = list(_sheets)
             # 评论区已经在上一步取过了，这里只负责拼出来。

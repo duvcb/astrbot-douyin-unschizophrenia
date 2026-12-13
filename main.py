@@ -96,7 +96,7 @@ _VV_MT = {"mtime": 0.0}
 # 注册名、StarTools 数据目录、配置文件都跟着它走；打包版目录是
 # astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
 PLUGIN_NAME = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.2.9"
+VERSION = "1.3.0"
 
 DEFAULTS = {
     "comment_share_enabled": True,
@@ -140,6 +140,7 @@ DEFAULTS = {
     "cleanup_summary_budget": 300,
     "cleanup_dry_run": False,
     "cleanup_skip_minutes": 10,
+    "cleanup_retry_after_minutes": 60,
     "cleanup_image_placeholder": "[图片]",
     "comments_fetch_count": 20,
     "comments_hot_count": 5,
@@ -700,12 +701,11 @@ class DouyinControl(Star):
             t = self._norm_title(it.get("title"))
             if not t:
                 continue
-            # 本地补丁(share_fuzzy_guard_20261129)：包含匹配加两道闸，
-            # 防止「短标题恰好是别人标题的一部分」而拿到错的作品 id。
+            # 本地补丁(share_contain_20261210)：包含就算命中。
+            # 原来还有一道「短句至少占长句 45%」的长度闸，但两边根本不是同类文本
+            # （她传正文，缓存是整块卡片），同一条也会被拒（2026-12-10 12:07 第17集）。
             if target in t or t in target:
-                short, long_ = (target, t) if len(target) <= len(t) else (t, target)
-                if len(short) >= 8 and len(short) >= 0.45 * len(long_):
-                    return str(it.get("modal_id") or "")
+                return str(it.get("modal_id") or "")
         return ""
 
     async def _modal_id_for_title(self, title: str, scan: int = 10) -> str:
@@ -932,7 +932,6 @@ class DouyinControl(Star):
 
         return await anyio.to_thread.run_sync(call)
 
-    @filter.llm_tool(name="douyin_browse")
     async def tool_browse(self, event: AstrMessageEvent, count: int = 5):
         """刷抖音推荐流，返回若干条视频的标题、作者、点赞数和时长。
 
@@ -1045,10 +1044,10 @@ class DouyinControl(Star):
 
     @filter.llm_tool(name="douyin_like")
     async def tool_like(self, event: AstrMessageEvent, title: str):
-        """给刚才刷到的某条视频点赞（标题用 douyin_browse 返回的原文）。
+        """给刚才刷到的某条视频点赞（标题用最近一轮自主刷材料里的那个）。
 
         Args:
-            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            title(string): 视频标题，用最近一轮自主刷材料里的那个标题
         """
         ok, reason = self.can_like(manual=self._share_manual())
         if not ok:
@@ -1067,7 +1066,7 @@ class DouyinControl(Star):
         """看某条视频的热门评论，判断它到底好不好笑、有没有信息量。
 
         Args:
-            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            title(string): 视频标题，用最近一轮自主刷材料里的那个标题
             count(number): 看几条，默认 8
         """
         try:
@@ -1091,7 +1090,7 @@ class DouyinControl(Star):
         """真正打开某个视频看画面和字幕，得到画面描述和音轨转写（耗时约 30-90 秒）。
 
         Args:
-            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            title(string): 视频标题，用最近一轮自主刷材料里的那个标题
             mode(string): full（画面+转写）或 light（只看画面，快）
         """
         mid = await self._modal_id_for_title(title)
@@ -1189,35 +1188,17 @@ class DouyinControl(Star):
             res = await self._watch_url(url, view=view)
         except Exception as e:
             return f"看链接失败：{type(e).__name__}: {e}"
-        text = (res.get("text") or "").strip()
+        # 本地补丁(toolcard_20261207)：工具返回值也统一成【发来…】卡片
+        head = self._card_text(res, view, "【发来抖音视频】")
         if not want_sheets:
-            return text[:1200] if text else "链接打开了，但画面和声音都没取到。"
+            return head[:1500]
         sheets = [str(p) for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
         cap = self.cfg_int("browse_material_look_max_images")
         if cap and cap > 0:
             sheets = sheets[:cap]
         small = self._shrink_sheets(sheets)
-        said = text[:800]
         if not small:
-            return (said + "\n（没有抽到能看的画面）") if said else "链接打开了，但画面和声音都没取到。"
-        _is_post = bool((res.get("raw") or {}).get("is_post"))
-        if view == "look":
-            if _is_post:
-                intro = (
-                    "这是他发来的一篇图文作品，配图按 2×2 拼成下面 %d 张宫格图"
-                    "（每张从左到右、从上到下），没有做画面转述。" % len(small)
-                )
-            else:
-                intro = (
-                    "这是他发来的视频，画面按时间顺序切成下面 %d 张拼图"
-                    "（每张从左到右、从上到下），没有做画面转述。" % len(small)
-                )
-        else:
-            intro = (
-                "这是他发来的视频。画面拼图见下面 %d 张（按时间顺序从左到右、从上到下），"
-                "转述与台词见上面。" % len(small)
-            )
-        head = intro + (("\n台词/转写：" + said) if said else "")
+            return head + "\n（没有抽到能看的画面）"
         return self._tool_result_with_images(head, small)
 
     @filter.llm_tool(name="douyin_share_comment")
@@ -1225,7 +1206,7 @@ class DouyinControl(Star):
         """把某条视频下的一条评论用抖音原生转发功能分享出去（视频 + 评论卡片）。
 
         Args:
-            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            title(string): 视频标题，用最近一轮自主刷材料里的那个标题
             author(string): 评论作者名，留空则用热评第一条
             text(string): 评论内容前几个字，用于定位，可留空
         """
@@ -1268,7 +1249,7 @@ class DouyinControl(Star):
         """把刷到的视频用抖音原生转发功能分享给别人（默认转发名单里的第一个）。
 
         Args:
-            title(string): 视频标题，必须是 douyin_browse 返回的那一条
+            title(string): 视频标题，用最近一轮自主刷材料里的那个标题
         """
         if not str(self.cfg("douyin_user_id") or "").strip():
             return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
@@ -1404,35 +1385,266 @@ class DouyinControl(Star):
         except Exception:
             return ""
 
+    def _materialize_video(self, raw: str) -> str:
+        """把组件里的 file/url 变成可读的本地路径：file:// 转路径、http 下载、base64 落盘。"""
+        raw = str(raw or "").strip()
+        if not raw:
+            return ""
+        if raw.lower().startswith("base64://"):
+            try:
+                import base64 as _b64
+                import tempfile as _tf
+
+                data = _b64.b64decode(raw[len("base64://"):], validate=False)
+                fd, p = _tf.mkstemp(prefix="extvideo_", suffix=".mp4")
+                os.close(fd)
+                with open(p, "wb") as f:
+                    f.write(data)
+                return p
+            except Exception as e:
+                logger.warning("[douyin] 外部视频 base64 落盘失败：%s", e)
+                return ""
+        p = self._uri_to_path(raw)
+        if p and os.path.isfile(p):
+            return p
+        if raw.lower().startswith(("http://", "https://")):
+            try:
+                import tempfile as _tf
+                import urllib.request as _ur
+
+                req = _ur.Request(raw, headers={"User-Agent": "Mozilla/5.0"})
+                fd, p = _tf.mkstemp(prefix="extvideo_", suffix=".mp4")
+                os.close(fd)
+                with _ur.urlopen(req, timeout=120) as r, open(p, "wb") as f:
+                    left = 300 * 1024 * 1024
+                    while True:
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                        if left < 0:
+                            raise ValueError("视频超过 300MB")
+                        f.write(chunk)
+                return p
+            except Exception as e:
+                logger.warning("[douyin] 外部视频下载失败：%s", e)
+                return ""
+        return ""
+
     def _incoming_video_path(self, event: AstrMessageEvent) -> str:
-        """从消息链里找出可直接读的视频文件路径（QQ 等平台直接发来的文件）。"""
+        """从消息链里找出视频文件并落到本地路径（QQ 等平台直接发来的文件/视频）。"""
         try:
             from astrbot.api.message_components import File as _File
             from astrbot.api.message_components import Video as _Video
         except Exception:
             return ""
+        seen = []
         for comp in event.get_messages() or []:
-            path = ""
             try:
                 if isinstance(comp, _Video):
-                    path = str(getattr(comp, "path", "") or "")
-                    if not (path and os.path.isfile(path)):
-                        path = self._uri_to_path(str(getattr(comp, "file", "") or ""))
+                    cand = [
+                        str(getattr(comp, "path", "") or ""),
+                        str(getattr(comp, "file", "") or ""),
+                        str(getattr(comp, "url", "") or ""),
+                    ]
                 elif isinstance(comp, _File):
+                    cand = []
                     try:
-                        path = str(comp.file or "")  # 属性：file:// 转路径，有 url 会下载
+                        cand.append(str(comp.file or ""))
                     except Exception:
-                        path = str(getattr(comp, "file_", "") or "")
+                        pass
+                    cand.append(str(getattr(comp, "file_", "") or ""))
+                    cand.append(str(getattr(comp, "url", "") or ""))
                 else:
                     continue
             except Exception:
                 continue
-            if not path or not os.path.isfile(path):
-                continue
-            if os.path.splitext(path)[1].lower() not in self._VIDEO_EXTS:
-                continue
-            return path
+            seen.append((type(comp).__name__, [c[:120] for c in cand if c]))
+            for raw in cand:
+                p = self._materialize_video(raw)
+                if p and os.path.isfile(p):
+                    if os.path.splitext(p)[1].lower() in self._VIDEO_EXTS:
+                        return p
+        # 兜底：AstrBot 收到视频常落到 data/temp/media_video_*.mp4，取 3 分钟内最新的
+        try:
+            import glob as _glob
+            import time as _time
+
+            _data = os.path.dirname(os.path.dirname(self.data_dir))
+            _tmp = os.path.join(_data, "temp")
+            _cands = sorted(
+                _glob.glob(os.path.join(_tmp, "media_video_*.mp4")),
+                key=os.path.getmtime,
+                reverse=True,
+            )
+            if _cands and _time.time() - os.path.getmtime(_cands[0]) < 180:
+                logger.info(
+                    "[douyin] 组件里没给可用路径，改用 temp 里最新的视频：%s",
+                    os.path.basename(_cands[0]),
+                )
+                return _cands[0]
+        except Exception as _e:
+            logger.warning("[douyin] temp 兜底失败：%s", _e)
+        if seen:
+            logger.info("[douyin] 消息里有文件但没解析出视频：%s", seen)
         return ""
+
+    def _card_text(
+        self,
+        res: dict,
+        view: str,
+        head: str = "【发来视频】",
+        prefix: str = "",
+    ) -> str:
+        """拼【发来…】卡片正文：标题 / 视频或图文 / 音频。工具与消息钩子共用。"""
+        raw = res.get("raw") or {}
+        desc = " ".join(
+            str(d).strip() for d in (raw.get("descriptions") or []) if str(d).strip()
+        )
+        asr = str(raw.get("transcript") or "").strip()
+        if view == "look":
+            desc = ""
+        is_post = bool(raw.get("is_post"))
+        if is_post and head.endswith("视频】"):
+            head = head[: -len("视频】")] + "图文】"
+        label = "图文：" if is_post else "视频："
+        lines = [head]
+        # 标题：QQ 直传文件的标题是 fileseg_/media_video_ 这类临时名，不当标题
+        _title = str(raw.get("title") or "").strip()
+        if _title and not _title.startswith(
+            ("fileseg_", "media_video_", "extvideo_", "qqvideo_")
+        ):
+            lines.append("标题：" + _title)
+        lines.append((label + desc) if desc else label)
+        if asr:
+            lines.append("音频的文字：" + asr)
+        card = "\n".join(lines)
+        if prefix:
+            card = prefix.strip() + "\n" + card
+        return card
+
+    def _emit_video_card(
+        self,
+        event: AstrMessageEvent,
+        res: dict,
+        view: str,
+        head: str = "【发来视频】",
+        shrink: bool = False,
+        prefix: str = "",
+    ) -> bool:
+        """把看完的结果写成【发来视频】卡片，替换掉这条消息。"""
+        card = self._card_text(res, view, head, prefix)
+        sheets = [p for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
+        if shrink and sheets:
+            try:
+                sheets = self._shrink_sheets(sheets) or sheets
+            except Exception as e:
+                logger.warning("[douyin] 拼图压缩失败，用原图：%s", e)
+        try:
+            from astrbot.api.message_components import Image as _Image
+            from astrbot.api.message_components import Plain as _Plain
+
+            chain = [_Plain(text=card)]
+            for p in sheets:
+                chain.append(_Image.fromFileSystem(str(p)))
+            event.message_obj.message = chain
+            event.message_str = card
+        except Exception as e:
+            logger.warning("[douyin] 视频卡片写回消息失败：%s", e)
+            return False
+        logger.info("[douyin] 视频卡片已并入消息：%d 字，拼图 %d 张", len(card), len(sheets))
+        return True
+
+    @staticmethod
+    def _text_after_link(text: str, url: str) -> str:
+        """取跟着链接打的话：优先链接后面的文字，没有就用前面的，顺手滤掉分享码。"""
+        t = str(text or "")
+        if url and url in t:
+            before, after = t.split(url, 1)
+        else:
+            before, after = t, ""
+        raw = (after.strip() or before.strip())
+        keep = []
+        for tok in raw.split():
+            w = tok.strip("，。,)）")
+            if not w:
+                continue
+            has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in w)
+            # 抖音分享串里的乱码（E@H.ip / 11/07 / :3pm / jCU:/）：短、带符号、没中文
+            if not has_cjk and len(w) <= 12 and any(ch in w for ch in "@/:"):
+                continue
+            keep.append(w)
+        return " ".join(keep).strip()
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def _on_bilibili_link(self, event: AstrMessageEvent):
+        """聊天里出现 B站链接：走抖音同一条抽帧/转述/转写管线，卡片格式一致。
+
+        本地补丁(bililink_20261207)：以前这类链接只能靠她现写 python 调 API，
+        质量看心情；这里统一接管。
+        """
+        try:
+            if str(event.get_platform_name() or "") == "douyin":
+                return
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if "GroupMessage" in umo:
+                return
+            text = str(getattr(event, "message_str", "") or "")
+            import re as _re
+
+            m = _re.search(r"https?://[^\s\u4e00-\u9fff【】]+", text)
+            url = m.group(0).rstrip("，。,)）") if m else ""
+            low = url.lower()
+            if not (("b23.tv/" in low) or ("bilibili.com/video/" in low)):
+                return
+        except Exception:
+            return
+        view = _norm_view(self.cfg("view_mode"))
+        logger.info("[douyin] 收到 B站链接（%s 模式）：%s", view, url)
+        try:
+            res = await self._watch_url(url, view=view)
+        except Exception as e:
+            logger.warning("[douyin] B站链接看不了：%s", e)
+            return
+        self._emit_video_card(
+            event, res, view, "【发来b站视频】",
+            prefix=self._text_after_link(text, url),
+        )
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def _on_douyin_link(self, event: AstrMessageEvent):
+        """QQ 等非抖音平台上的抖音链接：自动走抽帧管线，卡片头【发来抖音视频】。
+
+        本地补丁(dylink_20261207)：抖音平台自己的事件一律不碰——adapter 的
+        卡片/私信监听那条路照旧，这里只处理别的平台里出现的抖音链接。
+        """
+        try:
+            if str(event.get_platform_name() or "") == "douyin":
+                return
+            umo = str(getattr(event, "unified_msg_origin", "") or "")
+            if "GroupMessage" in umo:
+                return
+            text = str(getattr(event, "message_str", "") or "")
+            import re as _re
+
+            m = _re.search(r"https?://[^\s\u4e00-\u9fff【】]+", text)
+            url = m.group(0).rstrip("，。,)）") if m else ""
+            low = url.lower()
+            if not (("douyin.com/" in low) or ("v.douyin.com/" in low)):
+                return
+        except Exception:
+            return
+        view = _norm_view(self.cfg("view_mode"))
+        logger.info("[douyin] 收到抖音链接（%s 模式）：%s", view, url)
+        try:
+            res = await self._watch_url(url, view=view)
+        except Exception as e:
+            logger.warning("[douyin] 抖音链接看不了：%s", e)
+            return
+        self._emit_video_card(
+            event, res, view, "【发来抖音视频】", shrink=True,
+            prefix=self._text_after_link(text, url),
+        )
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _on_external_video(self, event: AstrMessageEvent):
@@ -1471,39 +1683,7 @@ class DouyinControl(Star):
             logger.warning("[douyin] 外部视频看不了：%s", e)
             return
 
-        raw = res.get("raw") or {}
-        desc = " ".join(
-            str(d).strip() for d in (raw.get("descriptions") or []) if str(d).strip()
-        )
-        asr = str(raw.get("transcript") or "").strip()
-        sheets = [p for p in (res.get("sheets") or []) if os.path.isfile(str(p))]
-        if view == "look":
-            desc = ""
-
-        lines = ["【发来视频】"]
-        lines.append(("视频：" + desc) if desc else "视频：")
-        if asr:
-            lines.append("音频的文字：" + asr)
-        card = "\n".join(lines)
-
-        try:
-            from astrbot.api.message_components import Image as _Image
-            from astrbot.api.message_components import Plain as _Plain
-
-            chain = [_Plain(text=card)]
-            for p in sheets:
-                chain.append(_Image.fromFileSystem(str(p)))
-            event.message_obj.message = chain
-            event.message_str = card
-        except Exception as e:
-            logger.warning("[douyin] 外部视频结果写回消息失败：%s", e)
-            return
-        logger.info(
-            "[douyin] 外部视频已并入消息：转述 %d 字，转写 %d 字，拼图 %d 张",
-            len(desc),
-            len(asr),
-            len(sheets),
-        )
+        self._emit_video_card(event, res, view)
 
     @filter.regex(r"^\s*/?(合并上下文)\s*$")
     async def cmd_shared_merge(self, event: AstrMessageEvent):
@@ -1936,6 +2116,26 @@ class DouyinControl(Star):
                 images = images[:cap]
         self._material_sheets = []
         lines = ["【自主观看·插件注入】（你刚刷到一条抖音，看完了）", "标题：" + self._clean_title(title)]
+        # 本地补丁(asrlook_20261208)：先解析【画面】/【台词】，look 模式也要台词
+        _d_parts: list[str] = []
+        _a_parts: list[str] = []
+        _cur = "d"
+        for _line in str(watched or "").splitlines():
+            _s = _line.strip()
+            if not _s:
+                continue
+            if _s.startswith("【台词】"):
+                _cur = "a"
+                _a_parts.append(_s.split("】", 1)[-1].strip())
+                continue
+            if _s.startswith("【画面】"):
+                _cur = "d"
+                _d_parts.append(_s.split("】", 1)[-1].strip())
+                continue
+            (_a_parts if _cur == "a" else _d_parts).append(_s)
+        _desc_txt = " ".join(_d_parts).strip()
+        _asr_txt = " ".join(_a_parts).strip()
+
         if view == "look":
             if images and is_post:
                 lines.append(
@@ -1946,30 +2146,14 @@ class DouyinControl(Star):
                 lines.append("视频内容：（这轮不转述，直接看下面 %d 张抽帧拼图，每张按时间顺序从左到右、从上到下）" % len(images))
             else:
                 lines.append("视频内容：（没拿到画面，也没转述）")
+            if _asr_txt:
+                lines.append("音频的文字：" + _asr_txt)
         else:
-            # 本地补丁(fmtalign_20261204)：对齐 ② 的格式——画面描述和音频转写
-            # 拆成两行，台词不再用【画面】【台词】内部标签塞在"视频内容"底下。
-            _d_parts: list[str] = []
-            _a_parts: list[str] = []
-            _cur = "d"
-            for _line in str(watched or "").splitlines():
-                _s = _line.strip()
-                if not _s:
-                    continue
-                if _s.startswith("【台词】"):
-                    _cur = "a"
-                    _a_parts.append(_s.split("】", 1)[-1].strip())
-                    continue
-                if _s.startswith("【画面】"):
-                    _cur = "d"
-                    _d_parts.append(_s.split("】", 1)[-1].strip())
-                    continue
-                (_a_parts if _cur == "a" else _d_parts).append(_s)
-            _desc_txt = " ".join(_d_parts).strip()
-            _asr_txt = " ".join(_a_parts).strip()
             lines.append("视频内容：" + (_desc_txt or watched or "（没拿到）"))
             if _asr_txt:
                 lines.append("音频的文字：" + _asr_txt)
+            # 本地补丁(fmtalign_20261204)：对齐 ② 的格式——画面描述和音频转写
+            # 拆成两行，台词不再用【画面】【台词】内部标签塞在"视频内容"底下。
         hot = [str((c or {}).get("text") or "").strip() for c in (comments or [])]
         hot = [h for h in hot if h]
         if hot:

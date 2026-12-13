@@ -398,6 +398,8 @@ def _as_epoch(value):
 
 IMAGE_CAPTION_RE = re.compile(r"<image_caption>[\s\S]*?</image_caption>", re.I)
 IMAGE_PATH_RE = re.compile(r"\[Image (?:Attachment|\d+):[\s\S]*?original path[^\]]*\]", re.I)
+# 本地补丁(sysnotice_20261209)：AstrBot 把动图转 3×3 拼图时插的 <system_notice>，一律清掉
+SYSTEM_NOTICE_RE = re.compile(r"<system_notice>[\s\S]*?</system_notice>", re.I)
 
 
 def _strip_image_marks(history, placeholder="[图片]"):
@@ -420,7 +422,8 @@ def _strip_image_marks(history, placeholder="[图片]"):
         if isinstance(content, str):
             new_text, n = IMAGE_CAPTION_RE.subn("", content)
             new_text, n2 = IMAGE_PATH_RE.subn("", new_text)
-            if n or n2:
+            new_text, n3 = SYSTEM_NOTICE_RE.subn("", new_text)
+            if n or n2 or n3:
                 new_text = new_text.strip()
                 history[idx] = dict(msg, content=new_text or placeholder)
                 changed += 1
@@ -438,7 +441,8 @@ def _strip_image_marks(history, placeholder="[图片]"):
             text = str(p.get("text") or "")
             new_text, n1 = IMAGE_CAPTION_RE.subn("", text)
             new_text, n2 = IMAGE_PATH_RE.subn("", new_text)
-            if not (n1 or n2):
+            new_text, n3 = SYSTEM_NOTICE_RE.subn("", new_text)
+            if not (n1 or n2 or n3):
                 parts.append(p)
                 continue
             touched = True
@@ -503,7 +507,16 @@ class DouyinCleanup:
             logger.info("[douyin-cleanup] 下次执行：约 %d 秒后", int(wait))
             await asyncio.sleep(wait)
             try:
-                await self._run_once()
+                ok = await self._run_once()
+                if not ok:
+                    # 本地补丁(cleanupretry_20261209)：被拦就隔一小时再试一次
+                    retry_min = max(1, int(self._c("cleanup_retry_after_minutes", 60) or 60))
+                    logger.warning(
+                        "[douyin-cleanup] 本轮被拦，%d 分钟后再试一次", retry_min
+                    )
+                    await asyncio.sleep(retry_min * 60)
+                    if not await self._run_once():
+                        logger.warning("[douyin-cleanup] 重试仍被拦，等下一次定时")
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -555,7 +568,7 @@ class DouyinCleanup:
         cm = getattr(self.owner.context, "conversation_manager", None)
         if cm is None:
             logger.warning("[douyin-cleanup] 拿不到 conversation_manager，跳过")
-            return
+            return False
 
         dry_run = bool(self._c("cleanup_dry_run", False))
         keep_materials = max(0, int(self._c("cleanup_keep_materials", 3) or 0))
@@ -583,7 +596,7 @@ class DouyinCleanup:
             convs = await cm.get_conversations()
         except Exception as e:  # noqa: BLE001
             logger.warning("[douyin-cleanup] 读取会话列表失败：%s", e)
-            return
+            return False
 
         want = set(self._target_umos())
         targets = []
@@ -593,7 +606,7 @@ class DouyinCleanup:
                 targets.append((umo, conv))
 
         if not targets:
-            return
+            return True
 
         logger.info(
             "[douyin-cleanup] 开始：相关会话 %d 个（dry_run=%s，保留最近 %d 条材料）",
@@ -607,7 +620,7 @@ class DouyinCleanup:
         for umo, conv in targets:
             if self._has_active_event(umo):
                 logger.warning("[douyin-cleanup] %s 有在途请求，今天不执行", umo)
-                return
+                return False
             if skip_minutes:
                 ts = _as_epoch(getattr(conv, "updated_at", None))
                 if ts and now - ts < skip_minutes * 60:
@@ -616,7 +629,7 @@ class DouyinCleanup:
                         umo,
                         skip_minutes,
                     )
-                    return
+                    return False
 
         total_compressed = 0
         total_images = 0
@@ -679,3 +692,4 @@ class DouyinCleanup:
             total_images,
             "（dry_run，未写库）" if dry_run else "",
         )
+        return True

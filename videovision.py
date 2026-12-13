@@ -444,6 +444,54 @@ def _download_douyin_local(url: str, out: str) -> dict:
     raise last if last else RuntimeError("下载失败")
 
 
+def _download_ytdlp_module(url: str, out: str) -> dict:
+    """非抖音链接的兜底下载：用 yt_dlp 模块（B站等），优先 720p 合成 mp4。
+
+    本地补丁(bililink_20261207)：打包版机器上没有 data/tools/video_watch，
+    以前非抖音链接直接报错；这里改成自给自足。
+    """
+    try:
+        import yt_dlp
+    except Exception as e:
+        raise RuntimeError("没有 yt-dlp（pip install yt-dlp）：%s" % e)
+    if os.path.exists(out):
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+        # 优先 H.264：AV1 在部分 ffmpeg 构建里解不了，抽帧会失败
+        "format_sort": ["vcodec:h264", "res:720"],
+        "merge_output_format": "mp4",
+        "outtmpl": out,
+        "retries": 2,
+        "socket_timeout": 30,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        },
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as e:
+        raise RuntimeError("yt-dlp 下载失败: %s" % str(e)[:200])
+    if not os.path.isfile(out) or os.path.getsize(out) < 1024:
+        raise RuntimeError("yt-dlp 下载内容过小")
+    info = info or {}
+    return {
+        "title": str(info.get("title") or ""),
+        "author": str(info.get("uploader") or ""),
+        "duration_ms": int((info.get("duration") or 0) * 1000),
+    }
+
+
 def _download(url: str, out: str) -> dict:
     vw = _vw_safe()
     if os.path.isfile(url):
@@ -492,15 +540,20 @@ def _download(url: str, out: str) -> dict:
             except Exception as e:
                 last = e
         raise last if last else RuntimeError("下载失败")
+    # 本地补丁(bililink_20261207)：非抖音链接先走 data/tools 的 yt-dlp（机器上有就用），
+    # 没有就退回 yt_dlp 模块（requirements 里装了），保证打包版也能下 B站。
     for attempt in range(2):
-        if vw is None:
-            raise RuntimeError("非抖音链接需要 data/tools/video_watch 支持（本机没有）")
+        if vw is not None:
+            try:
+                return vw._download_ytdlp(url, out)
+            except Exception as e:
+                last = e
         try:
-            return vw._download_ytdlp(url, out)
+            return _download_ytdlp_module(url, out)
         except Exception as e:
             last = e
-            import time as _t
-            _t.sleep(2 + attempt * 2)
+        import time as _t
+        _t.sleep(2 + attempt * 2)
     raise last if last else RuntimeError("下载失败")
 
 
@@ -1188,7 +1241,13 @@ def _asr_worker(mp4: str, workdir: str, box: dict) -> None:
     try:
         if _stt_cfg():
             _vision_debug("转写：云端（面板 stt_model）")
-            box["r"] = _transcribe_cloud(mp4, workdir)
+            r = _transcribe_cloud(mp4, workdir)
+            # 本地补丁(asrlog_20261207)：失败原因别吞掉，否则只看到"没有音频文字"
+            if not r.get("ok") or not str(r.get("text") or "").strip():
+                _vision_debug("转写失败：%s" % (r.get("reason") or "返回空"))
+            else:
+                _vision_debug("转写完成：%d 字" % len(str(r.get("text") or "")))
+            box["r"] = r
         else:
             _vision_debug("转写：本地 SenseVoice（面板 stt_model 留空）")
             box["r"] = _local_transcribe(mp4)
