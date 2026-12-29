@@ -313,6 +313,11 @@ class Handler(BaseHTTPRequestHandler):
                     mid, target, payload.get("author") or "", payload.get("text") or ""
                 ))
 
+            if path == "/comment_video":
+                return self._json(State.bridge.post_comment(
+                    payload.get("modal_id") or "", payload.get("text") or ""
+                ))
+
             if path == "/share":
                 target = payload.get("target") or ""
                 title = payload.get("title") or ""

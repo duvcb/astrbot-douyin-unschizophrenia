@@ -59,7 +59,7 @@
   "like_on_share": {
     "type": "bool",
     "description": "② 转发｜转发时顺便点赞",
-    "hint": "在同一个视频弹窗里完成：先点赞，再转发。",
+    "hint": "在同一个视频弹窗里完成：先点赞，再转发。只管后台定时自主转发时的顺手点赞；手动转发、手动点赞不拦（既定设计）。",
     "default": true
   },
   "comment_share_enabled": {
@@ -116,7 +116,7 @@
   "stt_model": {
     "type": "string",
     "description": "⑤ 看视频｜音频转写模型",
-    "hint": "格式：供应商ID/模型名，例如 openai/whisper-1。走 OpenAI 兼容的 /audio/transcriptions 接口，供应商要在 AstrBot 服务商配置里已填 key。留空 = 自动用 AstrBot 里音频转写类（whisper 类型）的服务商；一个都没有就不转写，画面描述不受影响。",
+    "hint": "格式：供应商ID/模型名，例如 openai/whisper-1。走 OpenAI 兼容的 /audio/transcriptions 接口，供应商要在 AstrBot 服务商配置里已填 key。留空 = 用本地 SenseVoice 转写（不再自动找 AstrBot 的 whisper 类服务商）；本地模型加载不可用才放弃转写，画面描述不受影响。",
     "default": ""
   },
   "vision_primary_model": {
@@ -134,7 +134,7 @@
   "shared_qq_umo": {
     "type": "string",
     "description": "⑥ 上下文｜抖音绑定的身份会话",
-    "hint": "填一个 QQ 会话（格式 平台:私聊:对方ID），抖音消息会直接以这个身份进同一份对话（改完即生效，不用重启）。留空 = 抖音侧保持原生身份，两边各聊各的。",
+    "hint": "填一个 QQ 会话（格式 平台:FriendMessage:对方ID 或 平台:GroupMessage:对方ID；私聊填 FriendMessage、群聊填 GroupMessage，类型名要用英文），抖音消息会直接以这个身份进同一份对话（改完即生效，不用重启）。留空 = 抖音侧保持原生身份，两边各聊各的。",
     "default": ""
   }
 }

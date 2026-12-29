@@ -10,7 +10,6 @@ from astrbot.api import logger
 
 from .errors import DouyinParseError
 from .guest_api import DouyinGuestAPI
-from .render import DouyinCardRenderer
 from .slides import SlidesInfo
 from .video import RouterData
 
@@ -89,20 +88,6 @@ class DouyinResult:
 
 
 # region 链接工具
-def extract_douyin_links(text: str) -> list[str]:
-    links: list[str] = []
-    if not text:
-        return links
-    for pattern in [
-        DOUYIN_SHORT_LINK_PATTERN,
-        _DOUYIN_MODAL_PATTERN,
-        *_DOUYIN_LONG_PATTERNS,
-    ]:
-        for match in re.finditer(pattern, text, re.IGNORECASE):
-            links.append(_normalize_url(match.group(0)))
-    return links
-
-
 def _normalize_url(url: str) -> str:
     url = url.strip()
     if not url:
@@ -444,11 +429,6 @@ class DouyinExtractor:
         return None
 
     @staticmethod
-    def _pick_video_url(urls) -> str | None:
-        ordered_urls = DouyinExtractor._order_video_urls(urls)
-        return ordered_urls[0] if ordered_urls else None
-
-    @staticmethod
     def _order_video_urls(urls) -> list[str]:
         if not urls:
             return []
@@ -589,7 +569,5 @@ __all__ = [
     "DouyinExtractor",
     "DouyinParseError",
     "DouyinResult",
-    "DouyinCardRenderer",
-    "extract_douyin_links",
 ]
 # endregion

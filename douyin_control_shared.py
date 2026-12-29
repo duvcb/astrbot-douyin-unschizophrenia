@@ -8,6 +8,26 @@ main.py 与 adapter.py 是两个独立加载的模块（adapter 由 main 用 imp
 from __future__ import annotations
 
 
+# 平台名（本地补丁(a29_20261229)）：QQ 侧平台名只写一份，shared_context 与 main 都引用这里。
+QQ_PLATFORM = "aiocqhttp"
+_VALID_MTYPES = ("FriendMessage", "GroupMessage")
+
+
+def valid_session_str(s: str) -> bool:
+    """身份 umo 必须是 平台:类型:会话 三段，类型取值合法。
+
+    本地补丁(a29_20261229)：原 shared_context / adapter._bound_session /
+    main._inject_douyin_event 各写一份相同校验，统一收到这里，语义不变。
+    """
+    parts = str(s or "").strip().split(":", 2)
+    return (
+        len(parts) == 3
+        and bool(parts[0].strip())
+        and parts[1] in _VALID_MTYPES
+        and bool(parts[2].strip())
+    )
+
+
 def likes_num(raw) -> int:
     """把「1.2万」「3456」「3.4w」折成数字，用来按点赞排序。"""
     t = str(raw or "").strip().replace(",", "")

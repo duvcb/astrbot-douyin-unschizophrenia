@@ -1,11 +1,11 @@
 """抖音私信平台适配器。
 
-把本地 Playwright 桥（E:\\douyin_bridge\\service.py）暴露的私信能力，包装成
-AstrBot 的正式平台。这样抖音私信会走完整 pipeline：人设、历史、长期记忆、
-工具、主动消息，全部和 QQ 一致。
+把插件内置的 Playwright 桥（bridgepkg/service.py、bridgepkg/bridge.py）暴露的
+私信能力，包装成 AstrBot 的正式平台。这样抖音私信会走完整 pipeline：人设、
+历史、长期记忆、工具、主动消息，全部和 QQ 一致。
 
-消息来源：轮询桥的 /dm/latest（会话列表预览）
-消息出口：桥的 /dm/send
+消息来源：轮询桥的 /dm/events（页面内监听的新消息，取完即清空）
+消息出口：桥的 /dm/send（图片走 /dm/send_image）
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -56,8 +57,11 @@ DEFAULT_CONFIG = {
     "bot_user_id": "",
     "user_id": "",
     "user_name": "",
-    "poll_seconds": 2,
 }
+
+
+# 私信轮询间隔（秒）：固定 3 秒；面板没有这一项，也不从旧平台配置读取。
+_POLL_SECONDS = 3
 
 
 def _http_get(url: str, timeout: int = 60) -> dict:
@@ -75,6 +79,28 @@ def _http_post(url: str, payload: dict, timeout: int = 60) -> dict:
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def _image_source(comp) -> str:
+    """本地补丁(imgpath_20261219)：取桥能打开的真实图片来源。
+
+    AstrBot 的 Image.fromFileSystem 把 file 设成 file:///C:/... 地址、path 才是裸本机路径。
+    优先用实际存在的 path；只有地址时也解码成本机路径。网页地址/base64/data 原样返回。
+    """
+    local = str(getattr(comp, "path", "") or "")
+    if local and os.path.isfile(local):
+        return local
+    raw = str(getattr(comp, "file", "") or getattr(comp, "url", "") or "").strip()
+    if raw.lower().startswith("file://"):
+        try:
+            parsed = urllib.parse.urlparse(raw)
+            path = urllib.request.url2pathname(urllib.parse.unquote(parsed.path))
+            if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+                path = "\\\\" + parsed.netloc + path
+            return path
+        except Exception:
+            return raw
+    return raw
 
 
 
@@ -170,13 +196,8 @@ def _bound_session() -> str:
     类型是 FriendMessage/GroupMessage）返回空，事件保持抖音原生 umo。
     """
     u = str(_plugin_cfg().get("shared_qq_umo") or "").strip()
-    parts = u.split(":", 2)
-    if (
-        len(parts) == 3
-        and parts[0].strip()
-        and parts[1] in ("FriendMessage", "GroupMessage")
-        and parts[2].strip()
-    ):
+    # 本地补丁(a29_20261229)：校验统一到 douyin_control_shared.valid_session_str，语义不变。
+    if _mod_s.valid_session_str(u):
         return u
     return ""
 
@@ -199,7 +220,7 @@ class DouyinMessageEvent(AstrMessageEvent):
         for comp in message.chain:
             if not isinstance(comp, Image):
                 continue
-            src = getattr(comp, "file", "") or getattr(comp, "url", "") or ""
+            src = _image_source(comp)
             if not src or not self._bridge:
                 continue
             try:
@@ -239,7 +260,13 @@ class DouyinMessageEvent(AstrMessageEvent):
         """本平台不支持流式：收完所有分片后一次性发出，避免截断。"""
         buf = []
         async for chunk in generator:
-            buf.append(chunk)
+            # 本地补丁(stream_20261229)：核心 yield 的是 MessageChain；收完各分片的 Plain 文字，非文本块跳过。
+            comps = chunk.chain if isinstance(chunk, MessageChain) else (chunk if isinstance(chunk, list) else [chunk])
+            for c in comps:
+                if isinstance(c, Plain):
+                    buf.append(c.text)
+                elif isinstance(c, str):
+                    buf.append(c)
         await self.send(MessageChain([Plain("".join(buf))]))
 
 
@@ -253,20 +280,18 @@ class DouyinPlatform(Platform):
         cfg["target_name"] = pc.get("share_target_name") or cfg["target_name"]
         cfg["user_id"] = str(pc.get("douyin_user_id") or cfg["user_id"])
         cfg["bot_user_id"] = str(pc.get("douyin_bot_id") or cfg["bot_user_id"])
-        cfg["poll_seconds"] = int(pc.get("platform_poll_seconds") or cfg["poll_seconds"])
         cfg.update(platform_config or {})
         # 平台配置里只保留 id/type/enable，其余一律以插件面板为准（覆盖回去）
         cfg["bridge_url"] = pc.get("bridge_url") or cfg["bridge_url"]
         cfg["target_name"] = pc.get("share_target_name") or cfg["target_name"]
         cfg["user_id"] = str(pc.get("douyin_user_id") or cfg["user_id"])
         cfg["bot_user_id"] = str(pc.get("douyin_bot_id") or cfg["bot_user_id"])
-        cfg["poll_seconds"] = int(pc.get("platform_poll_seconds") or 2)
         self.base = str(cfg.get("bridge_url") or "").rstrip("/")
         self.target_name = str(cfg.get("target_name") or "")
         self.user_id = str(cfg.get("user_id") or "")
         self.user_name = str(cfg.get("user_name") or self.target_name)
         self.bot_id = str(cfg.get("bot_user_id") or "")
-        self.poll_seconds = max(3, int(cfg.get("poll_seconds") or 8))
+        self.poll_seconds = _POLL_SECONDS
 
         self._meta = PlatformMetadata(
             name="douyin",
@@ -283,9 +308,12 @@ class DouyinPlatform(Platform):
         # 启动时刻：桥会把私信面板里还挂着的旧卡片重投一遍，
         # 用它把“启动之前就存在”的消息挡掉，免得重启后重看历史视频。
         self._boot_ts = int(time.time() * 1000)
-        self._seen_texts = {}
         # 本地补丁(dmseen_20261203)：已看视频卡片从磁盘恢复，插件重载/桥重启不重投
         self._seen_ids = self._seen_load()
+        # 本地补丁(a40_20261229)：已看记录落盘状态（待存改动/上次写成功时刻/连续失败次数）
+        self._seen_dirty = False
+        self._seen_dirty_at = 0.0
+        self._seen_save_fails = 0
         # 本地补丁(agginfix_20261205)：聚合缓冲回 __init__——dmseen 补丁插入时
         # 把这三行挤进了 _seen_save 尾部，普通文字私信先到就 AttributeError
         self._agg_buf = []
@@ -311,17 +339,72 @@ class DouyinPlatform(Platform):
             return {}
 
     def _seen_save(self) -> None:
-        """节流落盘：最多 60 秒写一次，写坏了也不影响主流程。"""
+        """节流落盘：成功保存后 60 秒内不重写；失败的待存改动下轮继续重试。"""
+        # 本地补丁(a40_20261229)：旧实现先记节流时间再写盘、失败吞掉仍算 60 秒；
+        # 现在只在写盘成功后更新时间戳并清 dirty，失败只记日志不抛。
+        if not getattr(self, "_seen_dirty", False):
+            return
+        now = time.time()
+        if getattr(self, "_seen_dirty_at", 0) > now - 60:
+            return
+        self._seen_write(now)
+
+    def _seen_write(self, now: float) -> bool:
+        """原子写盘：同目录临时文件写完 fsync 后 os.replace；失败清临时文件、保留 dirty。"""
+        tmp = None
         try:
-            now = time.time()
-            if getattr(self, "_seen_dirty_at", 0) > now - 60:
-                return
-            self._seen_dirty_at = now
-            os.makedirs(os.path.dirname(self._seen_path()), exist_ok=True)
-            with open(self._seen_path(), "w", encoding="utf-8") as f:
+            path = self._seen_path()
+            folder = os.path.dirname(path)
+            os.makedirs(folder, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                prefix=".dm_seen.", suffix=".tmp", dir=folder
+            )
+            try:
+                f = os.fdopen(fd, "w", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
+            with f:
                 json.dump(self._seen_ids, f, ensure_ascii=False)
-        except Exception:
-            pass
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+            self._seen_dirty_at = now
+            self._seen_dirty = False
+            self._seen_save_fails = 0
+            return True
+        except Exception as e:
+            fails = getattr(self, "_seen_save_fails", 0) + 1
+            self._seen_save_fails = fails
+            # 清掉旧的成功时间戳：失败的待存改动下一轮（即使不到 60 秒）立刻重试
+            self._seen_dirty_at = 0.0
+            # 第一次及每 20 次失败记一条 warning，磁盘持续坏时不刷屏
+            if fails == 1 or fails % 20 == 0:
+                logger.warning(
+                    "[douyin-platform] 已看视频记录落盘失败（第 %d 次，保留待存下轮重试）：%s",
+                    fails,
+                    e,
+                )
+            return False
+        finally:
+            # 只清理本次创建、尚未成功替换的临时文件；旧 dm_seen.json 保持原样
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _seen_flush(self) -> None:
+        """退出/停止前补存：忽略 60 秒节流，有待存改动就立即写一次。"""
+        if not getattr(self, "_seen_dirty", False):
+            return
+        self._seen_write(time.time())
+
+    async def terminate(self) -> None:
+        # 本地补丁(a40_20261229)：平台停止/核心退出时先补存已看视频记录
+        self._seen_flush()
+        await super().terminate()
 
     def meta(self) -> PlatformMetadata:
         return self._meta
@@ -367,8 +450,10 @@ class DouyinPlatform(Platform):
             getattr(self, "_birth", "unknown"),
         )
         while True:
+            # 本地补丁(a40_20261229)：每轮尝试落盘待存改动；无改动或 60 秒窗口未到不写盘
+            self._seen_save()
             try:
-                # 正常 2 秒一轮；连续失败时退避，避免刷屏
+                # 正常 3 秒一轮；连续失败时退避，避免刷屏
                 wait = self.poll_seconds if self._fail_count == 0 else min(
                     60, self.poll_seconds * (2 ** min(self._fail_count - 1, 5))
                 )
@@ -519,20 +604,6 @@ class DouyinPlatform(Platform):
                             logger.info(
                                 "[douyin-platform] 转发评论没解析出视频，按普通消息处理"
                             )
-                    # 命令不参与文本去重：重复发同一条命令必须能再次触发
-                    is_cmd_msg = (not is_share) and self._is_command(text)
-                    if not is_share and not is_cmd_msg:
-                        # 普通消息：桥重启后会把历史重投，用短窗口去重挡掉
-                        if text and now_seen - self._seen_texts.get(text, 0) < 60:
-                            logger.info("[douyin-platform] 重复消息，跳过：%s", text[:20])
-                            continue
-                        if text:
-                            self._seen_texts[text] = now_seen
-                            if len(self._seen_texts) > 300:
-                                cutoff = now_seen - 1800
-                                self._seen_texts = {
-                                    k: v for k, v in self._seen_texts.items() if v > cutoff
-                                }
                     if is_share and not video_url and _plugin_cfg().get("auto_watch_shares", True):
                         # 卡片里没有链接，点开解析一下视频 ID
                         # 本地补丁(vcard_dedupe_20261205)：点之前先按「文本+封面路径」去重。
@@ -577,6 +648,7 @@ class DouyinPlatform(Platform):
                                     k: v for k, v in self._seen_ids.items()
                                     if v > now_seen - 172800
                                 }
+                            self._seen_dirty = True
                             self._seen_save()
                         if video_url not in self._watching:
                             self._watching.add(video_url)
@@ -683,7 +755,7 @@ class DouyinPlatform(Platform):
                 self._watch_in_batch = False
 
     COMMAND_WORDS = ("切工作", "切日常", "当前模式", "工作模式", "日常模式",
-                     "合并上下文", "取消合并", "上下文状态")
+                     "合并上下文", "上下文状态")
 
     def _is_command(self, text: str) -> bool:
         import re as _re
@@ -822,9 +894,11 @@ class DouyinPlatform(Platform):
             _img: list[str] = []
             try:
                 mid = video_url.rstrip("/").split("/")[-1].split("?")[0]
+                # 本地补丁(a34_20261229)：请求数只读一次，URL 与日志共用 want。
+                _want_raw = max(1, int(pc.get("comments_fetch_count") or 20))
                 cdata = await asyncio.to_thread(
                     _http_get,
-                    self.base + "/comments_by_id?modal_id=" + urllib.parse.quote(mid) + "&n=" + str(max(1, int(pc.get("comments_fetch_count") or 20))),
+                    self.base + "/comments_by_id?modal_id=" + urllib.parse.quote(mid) + "&n=" + str(_want_raw),
                     timeout=180,
                 )
                 items = (cdata or {}).get("items") or []
@@ -833,17 +907,24 @@ class DouyinPlatform(Platform):
                     await asyncio.sleep(2)
                     cdata = await asyncio.to_thread(
                         _http_get,
-                        self.base + "/comments_by_id?modal_id=" + urllib.parse.quote(mid) + "&n=" + str(max(1, int(pc.get("comments_fetch_count") or 20))),
+                        self.base + "/comments_by_id?modal_id=" + urllib.parse.quote(mid) + "&n=" + str(_want_raw),
                         timeout=180,
                     )
                     items = (cdata or {}).get("items") or []
-                logger.info("[douyin-platform] 评论取到 %d 条（要 20 条，投热评前 5）", len(items))
-                ranked = sorted(items, key=lambda c: _likes_num(c.get("likes")), reverse=True)
                 # 本地补丁(hotcount_20261203)：抓/投条数进面板（comments_fetch_count / comments_hot_count）
+                # 本地补丁(a34_20261229)：日志按实际设置打印；hot 先算，日志与选评共用同一份值。
                 try:
                     hot = int(pc.get("comments_hot_count") or 0)
                 except Exception:
                     hot = 5
+                hot_desc = f"前 {hot} 条" if hot > 0 else f"全部（设置 {hot}，0=全量）"
+                logger.info(
+                    "[douyin-platform] 评论取到 %d 条（要 %d 条，投热评%s）",
+                    len(items),
+                    _want_raw,
+                    hot_desc,
+                )
+                ranked = sorted(items, key=lambda c: _likes_num(c.get("likes")), reverse=True)
                 picked_list = [
                     str(c.get("text", "")) for c in (ranked if hot <= 0 else ranked[:hot])
                     if c.get("text")
@@ -924,12 +1005,13 @@ class DouyinPlatform(Platform):
             # 每条截 80 字，不再平铺。
             if picked_list:
                 text = text + "\n热评："
-                for _n, _c in enumerate(picked_list[:5], 1):
+                for _n, _c in enumerate(picked_list, 1):
                     text = text + "\n {}. {}".format(_n, str(_c)[:80])
+            # 本地补丁(comment_voice_20261226)：视频和图文都按点评后顺手说话，不要求总结或照搬评论区。
             text = text + (
                 "\n（回他时随手一句就行，可以敷衍，不用夸也不用总结；"
-                "挑一个点说，别把视频和评论都讲一遍。"
-                "）"
+                "挑一个点说，别把视频和评论都讲一遍，可以学学评论区的说话方式。\n"
+                "如果看见有趣的玩梗方式，用angel_remember记一笔）"
             )
         except Exception as e:
             logger.info("[douyin-platform] 看视频失败：%s", e)
@@ -1011,7 +1093,7 @@ class DouyinPlatform(Platform):
         for comp in message_chain.chain:
             if not isinstance(comp, Image):
                 continue
-            src = getattr(comp, "file", "") or getattr(comp, "url", "") or ""
+            src = _image_source(comp)
             if not src:
                 continue
             try:

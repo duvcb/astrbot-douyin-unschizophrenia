@@ -3,8 +3,8 @@
 当前做法：视频切成若干 60 秒片段，抽帧拼成 3×3 网格图，逐段交给视觉模型，
 最后按顺序拼接描述。
 
-本地补丁(ocvision_20261202)：首选 opencode_go/glm-5.3-flash，
-兜底 opencode_go/deepseek-v4.1-flash；key 统一从 AstrBot 的 provider_sources 取。
+转述的首要/兜底模型以插件面板配置为准（见 main.DEFAULTS 的
+vision_primary_model / vision_fallback_model）；key 仍从 AstrBot 的 provider_sources 取。
 """
 
 from __future__ import annotations
@@ -28,9 +28,6 @@ DATA = os.path.dirname(os.path.dirname(HERE))  # .../core/data
 PLUGIN_NAME = os.path.basename(HERE)
 PLUGIN_CFG_NAME = PLUGIN_NAME + "_config.json"
 TOOLS = os.path.join(DATA, "tools")
-BILI_CFG = os.path.join(
-    DATA, "config", "astrbot_plugin_bilibili_ai_bot_config.json"
-)
 # 本地副本优先：这样删掉 B 站插件也不影响这里的看视频能力
 LOCAL_VISION_CFG = os.path.join(HERE, "vision_config.json")
 # 调试日志写到插件数据目录（不污染插件安装目录）
@@ -43,11 +40,14 @@ _HTTP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-MAX_CLIP_BYTES = 18 * 1024 * 1024
 # 抽帧时直接缩到这个尺寸（拼图每一格的大小）：单帧原尺寸太大，30 张就是千万像素级
 FRAME_W, FRAME_H = 640, 360
 # 3×3 拼图：9 帧拼一张，整张 1920×1080
 SHEET_COLS, SHEET_ROWS = 3, 3
+# 本地补丁(a33_20261229)：抖音视频与 ffmpeg 构建下载统一上限 500MB；
+# 边下边写盘（分块读），不再整段读进内存。仅代码常量，不进面板配置。
+MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
+_DOWNLOAD_CHUNK = 1024 * 1024
 
 
 def _ssl_ctx():
@@ -58,24 +58,6 @@ def _ssl_ctx():
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:
         return ssl.create_default_context()
-
-
-def _vision_candidates() -> list:
-    """按可靠性排出配置文件的候选路径，不依赖单一路径推算。"""
-    out = [LOCAL_VISION_CFG, BILI_CFG]
-    # 从本文件往上找：任何 <祖先>/config/astrbot_plugin_bilibili_ai_bot_config.json
-    cur = HERE
-    for _ in range(6):
-        cur = os.path.dirname(cur)
-        if not cur or cur == os.path.dirname(cur):
-            break
-        out.append(os.path.join(cur, "config", "astrbot_plugin_bilibili_ai_bot_config.json"))
-    seen, uniq = set(), []
-    for p in out:
-        if p and p not in seen:
-            seen.add(p)
-            uniq.append(p)
-    return uniq
 
 
 def _provider_from_astrbot(source_id: str, host_hint: str = "") -> dict:
@@ -149,14 +131,6 @@ def _vision_debug(msg: str) -> None:
             f.write(line)
     except Exception:
         pass
-
-
-def _bare_model(name: str) -> str:
-    """去掉“供应商/”前缀并小写：接口只认裸模型名。"""
-    m = str(name or "").strip()
-    if "/" in m:
-        m = m.split("/", 1)[1]
-    return m.lower()
 
 
 def _vision_cfg() -> dict:
@@ -283,7 +257,7 @@ def _ffmpeg_path() -> str:
 
 def _download_ffmpeg() -> str:
     """下载 ffmpeg 构建到 FF_DIR，抽出 ffmpeg.exe/ffprobe.exe（标记防重复）。"""
-    import io as _io
+    import tempfile
     import urllib.request
     import zipfile
 
@@ -291,28 +265,44 @@ def _download_ffmpeg() -> str:
     done_marker = os.path.join(FF_DIR, ".done")
     exe = os.path.join(FF_DIR, "ffmpeg.exe")
     alt = os.path.join(FF_DIR, "bin", "ffmpeg.exe")
+    # 本地补丁(a33_20261229)：exe/alt 真的在才算装好；.done 在而 exe 不在时继续往下重新下载。
     if os.path.isfile(exe) or os.path.isfile(alt):
         with open(done_marker, "w", encoding="utf-8") as f:
             f.write("ok\n")
         return exe if os.path.isfile(exe) else alt
-    if os.path.isfile(done_marker):
-        return ""
     urls = [
         "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
         "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
     ]
     for u in urls:
         _vision_debug("开始下载 ffmpeg：%s" % u)
+        tmp_zip = ""
         try:
             req = urllib.request.Request(u, headers={"User-Agent": _HTTP_UA})
-            with urllib.request.urlopen(req, timeout=3600, context=_ssl_ctx()) as r:
-                blob = r.read()
-            zf = zipfile.ZipFile(_io.BytesIO(blob))
-            for name in zf.namelist():
-                base = os.path.basename(name)
-                if base in ("ffmpeg.exe", "ffprobe.exe"):
-                    with zf.open(name) as src, open(os.path.join(FF_DIR, base), "wb") as dst:
-                        dst.write(src.read())
+            # 本地补丁(a33_20261229)：流式写到 FF_DIR 下的临时 zip（上限 500MB），
+            # 解压时 exe 也分块写；本次临时 zip 无论成败都在 finally 删除。
+            fd, tmp_zip = tempfile.mkstemp(prefix=".ffmpeg_", suffix=".zip.part", dir=FF_DIR)
+            os.close(fd)
+            with urllib.request.urlopen(req, timeout=3600, context=_ssl_ctx()) as r, open(tmp_zip, "wb") as f:
+                size = 0
+                while True:
+                    chunk = r.read(_DOWNLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > MAX_DOWNLOAD_BYTES:
+                        raise ValueError("ffmpeg 下载超过 %dMB" % (MAX_DOWNLOAD_BYTES // (1024 * 1024)))
+                    f.write(chunk)
+            with zipfile.ZipFile(tmp_zip) as zf:
+                for name in zf.namelist():
+                    base = os.path.basename(name)
+                    if base in ("ffmpeg.exe", "ffprobe.exe"):
+                        with zf.open(name) as src, open(os.path.join(FF_DIR, base), "wb") as dst:
+                            while True:
+                                buf = src.read(_DOWNLOAD_CHUNK)
+                                if not buf:
+                                    break
+                                dst.write(buf)
             if os.path.isfile(exe):
                 with open(done_marker, "w", encoding="utf-8") as f:
                     f.write(u + "\n")
@@ -320,6 +310,12 @@ def _download_ffmpeg() -> str:
                 return exe
         except Exception as e:
             _vision_debug("ffmpeg 下载失败（%s）：%s" % (u, e))
+        finally:
+            if tmp_zip:
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
     return ""
 
 
@@ -428,19 +424,42 @@ def _download_douyin_local(url: str, out: str) -> dict:
                     "Referer": "https://www.douyin.com/",
                 },
             )
+            # 本地补丁(a33_20261229)：先分块写到 out 同目录的临时文件，成功才原子替换到 out；
+            # 累计超过 500MB 或读写/网络失败时只清理本次的临时文件，然后换下一个候选。
+            part = ""
             with urllib.request.urlopen(req, timeout=90, context=_ssl_ctx()) as resp:
-                data = resp.read()
-            if data and len(data) > 20000:
-                with open(out, "wb") as f:
-                    f.write(data)
-                return {
-                    "title": getattr(r, "title", "") or "",
-                    "author": getattr(r, "author", "") or "",
-                    "duration_ms": getattr(r, "duration", 0) or 0,
-                }
-            last = RuntimeError("下载内容过小（%d 字节）" % len(data or b""))
+                fd, part = tempfile.mkstemp(
+                    prefix=".video_", suffix=".part",
+                    dir=os.path.dirname(os.path.abspath(out)) or ".",
+                )
+                os.close(fd)
+                size = 0
+                with open(part, "wb") as f:
+                    while True:
+                        chunk = resp.read(_DOWNLOAD_CHUNK)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > MAX_DOWNLOAD_BYTES:
+                            raise ValueError("下载内容超过 %dMB" % (MAX_DOWNLOAD_BYTES // (1024 * 1024)))
+                        f.write(chunk)
+            if size <= 20000:
+                raise RuntimeError("下载内容过小（%d 字节）" % size)
+            os.replace(part, out)
+            part = ""
+            return {
+                "title": getattr(r, "title", "") or "",
+                "author": getattr(r, "author", "") or "",
+                "duration_ms": getattr(r, "duration", 0) or 0,
+            }
         except Exception as e:
             last = e
+        finally:
+            if part:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
     raise last if last else RuntimeError("下载失败")
 
 
@@ -557,148 +576,6 @@ def _download(url: str, out: str) -> dict:
     raise last if last else RuntimeError("下载失败")
 
 
-def _split_clips(mp4: str, workdir: str, duration: float) -> list:
-    """切片方案照搬成熟实现（B 站插件 inspection_intervals）：
-    ≤180 秒 → 0-60 / 60-120 / 120-180 三段；
-    >180 秒 → 开头 60 秒、中间 60 秒、结尾 60 秒三段。
-    """
-    if duration <= 0:
-        return [(mp4, 0.0, 0.0)]
-    if duration <= 180:
-        spans = [(o, min(o + 60, duration)) for o in (0, 60, 120) if o < duration]
-    else:
-        spans = [
-            (0, 60),
-            ((duration - 60) / 2, (duration + 60) / 2),
-            (duration - 60, duration),
-        ]
-    ffmpeg = _ffmpeg_path()
-    if not ffmpeg:
-        raise RuntimeError("没有可用的 ffmpeg（自动下载失败，详见 vision_debug.log）")
-    clips = []
-    for i, (begin, finish) in enumerate(spans):
-        out = os.path.join(workdir, f"clip_{i}.mp4")
-        try:
-            subprocess.run(
-                [ffmpeg, "-y", "-ss", f"{begin:.1f}", "-t", f"{max(0.5, finish - begin):.1f}",
-                 "-i", mp4, "-c", "copy", out],
-                capture_output=True, timeout=180,
-            )
-        except Exception:
-            continue
-        if os.path.isfile(out) and os.path.getsize(out) > 0:
-            clips.append((out, begin, finish - begin))
-    return clips or [(mp4, 0.0, duration)]
-
-
-def _frames_of(clip: str, workdir: str, count: int = 0, mode: str = "uniform") -> list:
-    """从一个片段里抽帧，返回 [(路径, 相对秒数)]。
-
-    count 为 0 时按 2 秒一帧算（最少 4 张、最多 40 张）。
-    """
-    duration = _probe_duration_ff(clip)
-    if duration <= 0:
-        duration = 1.0
-    if not count:
-        count = max(4, min(40, int(duration / 2.0 + 0.5) or 4))
-    if mode == "adaptive" and duration >= 6:
-        _ad = _frames_adaptive(clip, workdir, count, duration)
-        if _ad:
-            return _ad
-    ffmpeg = _ffmpeg_path()
-    if not ffmpeg:
-        return []
-    out = []
-    for i in range(count):
-        t = duration * (i + 0.5) / count
-        path = os.path.join(workdir, f"f_{os.path.basename(clip)}_{i}.jpg")
-        try:
-            subprocess.run(
-                [ffmpeg, "-y", "-ss", f"{t:.2f}", "-i", clip,
-                 "-frames:v", "1", "-vf", f"scale={FRAME_W}:{FRAME_H}",
-                 "-q:v", "3", path],
-                capture_output=True, timeout=60,
-            )
-        except Exception:
-            continue
-        if os.path.isfile(path) and os.path.getsize(path) > 0:
-            out.append((path, round(t, 1)))
-    return out
-
-
-def _frames_adaptive(clip: str, workdir: str, target: int, duration: float) -> list:
-    """按画面变化分配帧：密集抽 2fps → 灰度差算变化曲线 → 累计权重挑 target 帧。
-
-    只解一次码：抽出来的密图本身就是拼图尺寸，挑中的直接用。
-    任何一步失败都返回空列表，调用方自动回退到均匀抽。
-    """
-    import glob
-
-    ffmpeg = _ffmpeg_path()
-    if not ffmpeg:
-        return []
-    try:
-        from PIL import Image, ImageChops, ImageStat
-    except Exception:
-        return []
-    rate = 2.0
-    dense_dir = os.path.join(workdir, "dense_%d" % (abs(hash(clip)) % 100000))
-    try:
-        os.makedirs(dense_dir, exist_ok=True)
-        subprocess.run(
-            [ffmpeg, "-y", "-i", clip,
-             "-vf", "fps=%g,scale=%d:%d" % (rate, FRAME_W, FRAME_H),
-             "-q:v", "3", os.path.join(dense_dir, "d_%05d.jpg")],
-            capture_output=True, timeout=180,
-        )
-    except Exception:
-        return []
-    files = sorted(glob.glob(os.path.join(dense_dir, "d_*.jpg")))
-    if len(files) < 3:
-        return []
-    smalls = []
-    for p in files:
-        try:
-            smalls.append(Image.open(p).convert("L").resize((96, 54)))
-        except Exception:
-            smalls.append(None)
-    scores = []
-    prev = None
-    for im in smalls:
-        if im is None or prev is None:
-            scores.append(0.0)
-        else:
-            diff = ImageChops.difference(prev, im)
-            scores.append(float(ImageStat.Stat(diff).mean[0]))
-        if im is not None:
-            prev = im
-    # 3 点中值平滑：压掉硬切/闪光造成的单帧尖峰
-    smoothed = []
-    for i in range(len(scores)):
-        win = scores[max(0, i - 1): i + 2]
-        smoothed.append(sorted(win)[len(win) // 2])
-    top = max(smoothed) or 1.0
-    # 开方软化 + 保底 0.15：静止段也至少分到少量帧
-    weights = [((s / top) ** 0.5) + 0.15 for s in smoothed]
-    total = sum(weights) or 1.0
-    targets = [(k + 0.5) / target * total for k in range(target)]
-    picked, acc, k = [], 0.0, 0
-    for i, w in enumerate(weights):
-        acc += w
-        while k < len(targets) and acc >= targets[k]:
-            picked.append(i)
-            k += 1
-        if k >= len(targets):
-            break
-    out, seen = [], set()
-    for i in picked:
-        if i in seen or i >= len(files):
-            continue
-        seen.add(i)
-        out.append((files[i], round(i / rate, 1)))
-    return out
-
-
 def _sheets(frames: list, workdir: str, tag: str = "") -> list:
     """把抽出来的帧按 3×3 拼成若干张拼图，返回 [(拼图路径, 说明文字)]。
 
@@ -746,26 +623,6 @@ def _sheets(frames: list, workdir: str, tag: str = "") -> list:
             )
         )
     return sheets or [(p, f"约 {ts} 秒处") for p, ts in frames]
-
-
-def _shrink_clip(clip: str, workdir: str) -> str:
-    """片段过大时压一下，保证能送进模型。"""
-    out = os.path.join(workdir, "small_" + os.path.basename(clip))
-    try:
-        ffmpeg = _ffmpeg_path()
-        if not ffmpeg:
-            return ""
-        subprocess.run(
-            [ffmpeg, "-y", "-i", clip, "-vf", "scale=-2:720",
-             "-c:v", "libx264", "-crf", "30", "-preset", "veryfast",
-             "-an", out],
-            capture_output=True, timeout=180,
-        )
-        if os.path.isfile(out) and os.path.getsize(out) > 0:
-            return out
-    except Exception:
-        pass
-    return ""
 
 
 def _is_rate_limited(e: Exception) -> bool:
@@ -846,26 +703,21 @@ def _describe_frames(frames: list, prompt: str, cfg: dict) -> str:
     if "opencode" in str(cfg.get("base") or "").lower():
         req.add_header("x-opencode-session", "astrbot-douyin-vision")
     ctx = _ssl_ctx()
-    last_err = None
     # 本地补丁(one_try_20261128)：首要模型只试一次，失败立刻走兜底，不再退避重试
-    for attempt in range(1):
-        try:
-            with urllib.request.urlopen(req, timeout=180, context=ctx) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            text = (data["choices"][0]["message"]["content"] or "").strip()
-            if not text:
-                raise RuntimeError("视觉模型返回空内容")
-            return text
-        except Exception as e:
-            last_err = e
-            # ===== RATE_LIMIT_PATCH（2026-11-28）=====
-            # 原来 429 也照样退避重试三次，每段白等 70 秒（4s/10s/16s + 请求时间），
-            # 三段一条视频就是三分半。429 是确定性失败，直接抛出去走兜底。
-            if _is_rate_limited(e):
-                raise
-            # 本地补丁(one_try_20261128)：只试一次，不等
-            break
-    raise last_err if last_err else RuntimeError("视觉调用失败")
+    try:
+        with urllib.request.urlopen(req, timeout=180, context=ctx) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+        if not text:
+            raise RuntimeError("视觉模型返回空内容")
+        return text
+    except Exception as e:
+        # ===== RATE_LIMIT_PATCH（2026-11-28）=====
+        # 原来 429 也照样退避重试三次，每段白等 70 秒（4s/10s/16s + 请求时间），
+        # 三段一条视频就是三分半。429 是确定性失败，直接抛出去走兜底。
+        if _is_rate_limited(e):
+            raise
+        raise
 
 def _fetch_image(url: str, out_path: str) -> bool:
     """下载图文作品的图片（带 Referer，否则会被拒）。"""
@@ -912,7 +764,10 @@ def _post_modal_id(url: str) -> str:
 def _post_collage(frames: list, workdir: str, per_sheet: int = 4) -> list:
     """本地补丁(postgrid_20261128)：把图文配图拼成 2x2 宫格（每格 960，画布 1920）。
 
-    4 张一版，按 左→右、上→下 摆；不足 4 张留白。PIL 不可用时退回原图列表。
+    4 张一版，按 左→右、上→下 摆；不足 4 张留白。
+    本地补丁(b05_collage_20261229)：拼图失败不回退原图；没宫格就不送模型。
+    只用 PIL 拼图；PIL 不可用、整版没有可用配图或保存失败时都不退回原图，
+    只返回已成功拼出的宫格列表（可能为空）。
     """
     src = [p for p, _ in frames if os.path.isfile(p)]
     if not src:
@@ -927,6 +782,7 @@ def _post_collage(frames: list, workdir: str, per_sheet: int = 4) -> list:
     for si in range(0, len(src), per_sheet):
         chunk = src[si : si + per_sheet]
         canvas = _Img.new("RGB", (cell * 2, cell * 2), (255, 255, 255))
+        pasted = False
         for idx, p in enumerate(chunk):
             try:
                 im = _Img.open(p).convert("RGB")
@@ -936,13 +792,18 @@ def _post_collage(frames: list, workdir: str, per_sheet: int = 4) -> list:
             x = (idx % 2) * cell + (cell - im.width) // 2
             y = (idx // 2) * cell + (cell - im.height) // 2
             canvas.paste(im, (x, y))
+            pasted = True
+        # 本地补丁(b05_collage_20261229)：整版一张都没打开成功，不保存白版
+        if not pasted:
+            continue
         outp = os.path.join(workdir, f"post_sheet_{si // per_sheet + 1}.jpg")
         try:
             canvas.save(outp, "JPEG", quality=88)
             out.append(outp)
         except Exception:
-            return src
-    return out or src
+            # 本地补丁(b05_collage_20261229)：保存失败不回退原图，保留此前已拼好的宫格
+            return out
+    return out
 
 
 def _watch_post(
@@ -972,9 +833,6 @@ def _watch_post(
     if "图文" not in desc and not imgs:
         # 视频作品下载失败了，别拿它的封面配图当"图文"来描述
         return {}
-    if not desc and not imgs:
-        return {}
-
     descs = []
     if imgs:
         frames = []
@@ -1013,25 +871,27 @@ def _watch_post(
                 "这是一篇抖音图文作品的配图，按 2x2 拼成了宫格图（每张从左到右、从上到下）。"
                 "用 1-3 句话说清图片内容，有文字就把关键文字读出来。不要评论好坏。"
             )
-            try:
-                _t = _describe_frames(_for_model, ask, cfg)
-                if _t:
-                    descs.append(_t)
-            except Exception as e1:
-                # 本地补丁(post_20261128)：首要模型限流/失败时换兜底模型再试一次
-                _fb = _fallback_cfg()
-                if not _fb.get("key"):
-                    descs.append(f"（图片没看成：{type(e1).__name__}）")
-                else:
-                    try:
-                        _t2 = _describe_frames(_for_model, ask, _fb)
-                        if _t2:
-                            descs.append(_t2)
-                        _vision_debug("图文转述用兜底模型 %s 成功" % _fb.get("model"))
-                    except Exception as e2:
-                        descs.append(
-                            f"（图片没看成：{type(e1).__name__} -> {type(e2).__name__}）"
-                        )
+            # 本地补丁(b05_collage_20261229)：拼图失败不回退原图；没宫格就不送模型
+            if _for_model:
+                try:
+                    _t = _describe_frames(_for_model, ask, cfg)
+                    if _t:
+                        descs.append(_t)
+                except Exception as e1:
+                    # 本地补丁(post_20261128)：首要模型限流/失败时换兜底模型再试一次
+                    _fb = _fallback_cfg()
+                    if not _fb.get("key"):
+                        descs.append(f"（图片没看成：{type(e1).__name__}）")
+                    else:
+                        try:
+                            _t2 = _describe_frames(_for_model, ask, _fb)
+                            if _t2:
+                                descs.append(_t2)
+                            _vision_debug("图文转述用兜底模型 %s 成功" % _fb.get("model"))
+                        except Exception as e2:
+                            descs.append(
+                                f"（图片没看成：{type(e1).__name__} -> {type(e2).__name__}）"
+                            )
 
     return {
         "ok": True,
@@ -1193,12 +1053,18 @@ def _local_transcribe(path: str) -> dict:
     m = _local_asr_model()
     if not m:
         return {"ok": False, "reason": "本地模型不可用"}
+    wav = ""
     try:
         from funasr_onnx.utils.postprocess_utils import rich_transcription_postprocess
 
         # 本地补丁(asrfix_20261203)：funasr_onnx 不吃 mp4（返回空结果不报错），
         # 之前一直静默失败、每次都掉云端。先用 ffmpeg 抽 16k 单声道 wav 再喂模型。
         wav = os.path.join(tempfile.gettempdir(), "asr_%d.wav" % (int(time.time() * 1000) % 10 ** 9))
+        # 本地补丁(asrwav_20261229)：同名旧残留先清掉，免得抽音轨失败时误把旧 wav 当成本次结果
+        try:
+            os.remove(wav)
+        except OSError:
+            pass
         ff = _ffmpeg_path()
         if not ff:
             return {"ok": False, "reason": "没有 ffmpeg，抽不了音轨"}
@@ -1218,6 +1084,13 @@ def _local_transcribe(path: str) -> dict:
         return {"ok": bool(text), "text": text}
     except Exception as e:
         return {"ok": False, "reason": f"本地转写失败 {type(e).__name__}"}
+    finally:
+        # 本地补丁(asrwav_20261229)：本次生成的临时 wav 用完即删（成败都删），删不掉不改变转写结果
+        if wav:
+            try:
+                os.remove(wav)
+            except OSError:
+                pass
 
 
 def _asr_available() -> bool:
@@ -1428,8 +1301,6 @@ def watch(
     keep_sheets: bool = False,
     sheet_dir: str = "",
     describe: bool = True,
-    max_sheets: int = 0,
-    frames_mode: str = "adaptive",
 ) -> dict:
     """看一条视频：分段喂给视觉模型，可选音轨转写。"""
     cfg = _vision_cfg()

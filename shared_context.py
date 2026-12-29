@@ -3,20 +3,22 @@
 原本是独立的 astrbot_plugin_shared_context（打标逻辑更早来自 astrbot_plugin_platform_tag），
 2026-12-03 并进抖音插件做子模块。2026-12-04 起合并方式升级为「身份统一」：
 
-1. 绑定：面板 shared_qq_umo 填一个 QQ 会话 umo（格式 平台:私聊:对方ID），
+1. 绑定：面板 shared_qq_umo 填一个 QQ 会话 umo（格式 平台:FriendMessage:对方ID
+   或 平台:GroupMessage:对方ID；类型名是 FriendMessage/GroupMessage），
    适配器把抖音事件的 unified_msg_origin 直接覆写成它——在 AstrBot 眼里
    抖音消息生来就是那个 QQ 会话的消息，同一 umo、同一对话，核心的归属
    校验天然全过，不再需要任何核心补丁或指针切换。
 2. 打标：给 QQ 侧消息加【QQ】前缀；抖音侧消息由适配器预打【抖音】，
    打标钩子只认 aiocqhttp 平台名，两边不会互相误打。
 
-不注册自己的 Star，由 main.py 实例化后挂钩子；旧 state 文件保留（shared_id
-已无用处），改面板配置即时生效，无需重启。
+不注册自己的 Star，由 main.py 实例化后挂钩子；旧状态文件与启动校准空壳已删
+（本地补丁(b06_20261229)：插件不再读写旧 JSON 状态，enabled 只看面板配置
+shared_context_enabled，默认共享），改面板配置即时生效，无需重启。
 """
 
 from __future__ import annotations
 
-import json
+import importlib.util as _ilu_s
 import os
 import re
 
@@ -24,84 +26,40 @@ import re
 # 不再用 try/except 回退到 Python 内置 logging。
 from astrbot.api import logger
 
-QQ_PLATFORM = "aiocqhttp"
+# 同目录公共函数（本地补丁(a29_20261229)）：校验与会话平台名统一来自
+# douyin_control_shared.py，按文件路径 + 唯一模块名加载，避免 sys.modules 缓存旧版。
+_sp_s = os.path.join(os.path.dirname(os.path.abspath(__file__)), "douyin_control_shared.py")
+_spec_s = _ilu_s.spec_from_file_location("douyin_control_shared_sharedctx", _sp_s)
+_mod_s = _ilu_s.module_from_spec(_spec_s)
+_spec_s.loader.exec_module(_mod_s)
+valid_session_str = _mod_s.valid_session_str
+QQ_PLATFORM = _mod_s.QQ_PLATFORM
+
 TAG = "【QQ】"
+# 本地补丁(tieba_digest_20261218)：刷贴吧插件交给助手的模拟私信保持原开头，
+# 不能像真人 QQ 消息一样加【QQ】，否则固定标记不再是第一个字符。
+TIEBA_DIGEST_START = "【刷贴吧：插件注入】"
 # 这些整句命令不能被加前缀，否则命令/工作模式匹配不到
-TAG_SKIP_COMMANDS = {"切工作", "切日常", "当前模式", "工作模式", "日常模式"}
-LEGACY_STATE_PLUGIN = "astrbot_plugin_shared_context"
-_VALID_MTYPES = ("FriendMessage", "GroupMessage")
-
-
-def valid_session_str(s: str) -> bool:
-    """身份 umo 必须是 平台:类型:会话 三段，类型取值合法。"""
-    parts = str(s or "").strip().split(":", 2)
-    return (
-        len(parts) == 3
-        and bool(parts[0].strip())
-        and parts[1] in _VALID_MTYPES
-        and bool(parts[2].strip())
-    )
+# 本地补丁(a29_20261229)：补上只有兼容入口/查询、没有身份覆写的两条裸命令，
+# 否则 QQ 侧裸命令被加【QQ】前缀后匹配不到；已无处理器的旧词不再列入。
+TAG_SKIP_COMMANDS = {"切工作", "切日常", "当前模式", "工作模式", "日常模式",
+                     "合并上下文", "上下文状态"}
 
 
 class SharedContext:
     def __init__(self, owner):
         self.owner = owner
-        self.state_path = os.path.join(owner.data_dir, "shared_context.json")
-        self.state = self._load()
-
-    # ---------------- 状态 ----------------
-
-    def _load(self) -> dict:
-        st: dict = {}
-        try:
-            with open(self.state_path, encoding="utf-8") as f:
-                st = json.load(f) or {}
-        except Exception:
-            st = {}
-        if not isinstance(st, dict):
-            st = {}
-        if not st:
-            st = self._migrate_legacy()
-            self.state = st
-            if st:
-                self._save()
-        st.setdefault("enabled", True)
-        return st
-
-    def _migrate_legacy(self) -> dict:
-        """从老的独立插件迁一次 state；旧 shared_id 在身份统一模式下已无用处。"""
-        try:
-            from astrbot.core.star.star_tools import StarTools
-
-            old = os.path.join(StarTools.get_data_dir(LEGACY_STATE_PLUGIN), "state.json")
-            with open(old, encoding="utf-8") as f:
-                d = json.load(f)
-            if isinstance(d, dict) and d.get("shared_id"):
-                logger.info(
-                    "[douyin] 共享上下文：已从旧插件迁入 state（%s）", str(d.get("shared_id"))[:8]
-                )
-                return d
-        except Exception:
-            pass
-        return {}
-
-    def _save(self) -> None:
-        try:
-            with open(self.state_path, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, ensure_ascii=False, indent=1)
-        except Exception as e:
-            logger.warning("[douyin] 共享上下文：保存状态失败 %s", e)
 
     # ---------------- 配置 ----------------
 
     @property
     def enabled(self) -> bool:
+        # 本地补丁(b06_20261229)：旧状态开关已退役，只看面板配置，
+        # 读不到时默认共享（True）；不再读写磁盘上的旧状态文件。
         try:
-            if not bool(self.owner.cfg("shared_context_enabled")):
-                return False
+            return bool(self.owner.cfg("shared_context_enabled"))
         except Exception:
-            pass
-        return bool(self.state.get("enabled", True))
+            return True
 
     @property
     def bound(self) -> str:
@@ -115,32 +73,6 @@ class SharedContext:
     def umos(self) -> list:
         b = self.bound
         return [b] if b else []
-
-    # ---------------- 绑定（原"合并"） ----------------
-
-    async def apply(self) -> int:
-        """本地补丁(idty_20261204)：指针切换已退役。
-
-        身份统一模式下不存在跨 umo：抖音事件生来就带绑定身份，读写的
-        就是那个 umo 名下现有的对话，无需（也不能）再 switch_conversation。
-        保留本函数只为兼容旧调用点，恒返回 0。
-        """
-        if self.bound:
-            logger.info(
-                "[douyin] 共享上下文：身份统一生效（绑定 %s），无需指针切换",
-                self.bound[:40],
-            )
-        else:
-            logger.info("[douyin] 共享上下文：未配置绑定身份，抖音侧保持原生 umo")
-        return 0
-
-    async def boot(self) -> None:
-        if not self.enabled:
-            return
-        try:
-            await self.apply()
-        except Exception as e:
-            logger.warning("[douyin] 共享上下文：启动校准失败 %s", e)
 
     # ---------------- 打标 ----------------
 
@@ -160,6 +92,8 @@ class SharedContext:
         stripped = str(text or "").strip()
         if not stripped:
             return text
+        if stripped.startswith(TIEBA_DIGEST_START):
+            return text
         bare = re.sub(r"^(?:\[图片\]|\[视频\]|【[^】]*】)+", "", stripped).strip()
         if bare.startswith("/") or bare in TAG_SKIP_COMMANDS:
             return text
@@ -169,6 +103,8 @@ class SharedContext:
 
     def tag(self, event) -> None:
         try:
+            if event.get_extra("tieba_digest", False):
+                return
             if not self.should_tag(event):
                 return
             event.message_str = self.tag_text(getattr(event, "message_str", "") or "")

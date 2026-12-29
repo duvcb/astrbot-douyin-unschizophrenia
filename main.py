@@ -96,7 +96,7 @@ _VV_MT = {"mtime": 0.0}
 # 注册名、StarTools 数据目录、配置文件都跟着它走；打包版目录是
 # astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
 PLUGIN_NAME = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 DEFAULTS = {
     "comment_share_enabled": True,
@@ -108,13 +108,13 @@ DEFAULTS = {
     "peak_windows": ["09:00-12:00", "14:00-18:00"],
     "weekend_all_day": True,
     "browse_material_timeout": 90,
-    # 拼图张数上限：转述(describe) 最多 150 张喂给视觉模型；
-    # 看图(look) 最多 50 张进对话（图要进上下文，得省着点）
+    # 看作品拼图上限由 videovision 内部固定：转述 70 张、看图 50 张（见 videovision.watch）。
+    # 下面两项只用于其他投图处截断：
+    #   browse_material_max_images      —— adapter.py 收到私信视频后投图前截断张数
+    #   browse_material_look_max_images —— main.py QQ 看链接工具返回图、_deliver_material look 模式投图前截断
     "browse_material_max_images": 150,
     "browse_material_look_max_images": 50,
-    # 抽帧方式：adaptive=按画面变化分配（默认）；uniform=每 2 秒一刀
-    "browse_frames_mode": "adaptive",
-    "vision_prompt": '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n上限300字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么',
+    "vision_prompt": '这是同一条视频里的连续画面（按时间顺序）。\n按时间顺序详细地以讲故事的方式讲清楚这个视频：视频是什么风格，人物为主的视频着重写人物长什么样（相貌，穿搭，身材，风格）、在什么地方、有什么动作，你认为是在干什么，发生了什么；人物不为主（风景/静物/器械等为主）则写景物、物体的动态变化，发生了什么；纯文本类型的视频如聊天记录截图、帖子截图，就表明这是图片中文字，并且文字或对话尽量原样复述，话是谁说的也要说清楚\n标注你认为重要的字幕或文字，没有就不写。\n语气自然，像聊天一样\n字数上限＝图数✖70字，只描述，不脱离画面凭空编故事，不评价内容，禁止总结视频表达、体现、展现了什么',
     "daily_max_shares": 10,
     "share_target_name": "",
     "dm_allow_list": [],
@@ -124,7 +124,6 @@ DEFAULTS = {
     "bridge_url": "http://127.0.0.1:9003",
     "auto_browse_enabled": False,
     "shared_context_enabled": True,
-    "shared_qq_tag": True,
     "shared_qq_umo": "",
     "vision_primary_model": "opencode_go/deepseek-v4.1-flash",
     "vision_fallback_model": "opencode_go/glm-5.3-flash",
@@ -155,6 +154,17 @@ DEFAULTS = {
 }
 
 
+# 本地补丁(chatquiet_20261217)：用户最近还在和 bot 说话时，定时自主刷顺延。
+# 只拦定时自主刷；手动 /抖音刷一次 和她主动调工具不受影响。
+CHAT_QUIET_SECONDS = 180
+# 本地补丁(lastminute_20261223)：定时自主刷材料拼好、投给 bot 前，最近这么快内
+# 有过真实 QQ 发言就整轮不投（只防几乎同时出现；手动刷不受影响）。
+MATERIAL_QUIET_SECONDS = 60
+# 本地补丁(a33_20261229)：外部视频 http 下载上限 500MB（分块边下边写），同一口径也用于
+# _on_external_video 的大小闸门；仅代码常量，不进面板配置，不动 _conf_schema.json。
+EXTERNAL_VIDEO_MAX_BYTES = 500 * 1024 * 1024
+
+
 def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
@@ -179,6 +189,9 @@ class DouyinControl(Star):
         os.makedirs(self.data_dir, exist_ok=True)
         self._ledger_path = os.path.join(self.data_dir, "ledger.json")
         self._sched_task = None
+        # 本地补丁(chatquiet_20261217)：最近一次真实 QQ 用户发言时间（epoch 秒）。
+        self._last_user_chat_ts = 0.0
+        self._last_chat_defer_log_ts = 0.0
         # 共享上下文（打标 + QQ/抖音共用对话）子模块实例
         self.shared = _SC_MODULE.SharedContext(self) if _SC_MODULE is not None else None
         # 本地补丁(dycleanup_20261204)：每天清理抖音材料 / 图片路径的子模块
@@ -212,12 +225,7 @@ class DouyinControl(Star):
         # 本地补丁(cpretire_20261204)：核心补丁(share430)整体退役——核心已恢复原版
         # （5 处精确反向撤销，detect 复核全 stock），身份统一方案不再需要改核心；
         # 本文件不再引用 core_patch.py（文件已删），插件重载不会自动重打。
-        # 共享上下文：插件加载时校准一次（工作模式会自己跳过）
-        if self.shared is not None:
-            try:
-                await self.shared.boot()
-            except Exception as e:
-                logger.warning("[douyin] 共享上下文启动失败：%s", e)
+        # 共享上下文（本地补丁(b06_20261229)）：旧 boot/apply 空壳已删，加载时不再校准。
         # 本地补丁(dycleanup_20261204)：每天定时清理抖音材料与图片路径
         if self._cleanup is not None:
             try:
@@ -308,51 +316,6 @@ class DouyinControl(Star):
             except Exception as e:
                 logger.warning("[douyin] 桥守护出错：%s", e)
 
-    # ---------------- 与 AstrBot 用量统计对齐 ----------------
-
-    def _stats_db_path(self) -> str:
-        return os.path.join(
-            os.path.dirname(os.path.dirname(self.data_dir)), "data_v4.db"
-        )
-
-    def _platform_tokens(self) -> dict:
-        """读 AstrBot 的 provider_stats，统计最近 24 小时的用量（created_at 是 UTC）。"""
-        import datetime as _dt
-        import sqlite3
-
-        import time as _time
-
-        cached = getattr(self, "_token_cache", None)
-        if cached and _time.time() - cached[0] < 60:
-            return cached[1]
-
-        out = {"douyin": 0, "qq": 0, "calls": 0}
-        path = self._stats_db_path()
-        if not os.path.exists(path):
-            return out
-        # provider_stats.created_at 是 UTC；按滚动 24 小时统计（不再按自然日清零）
-        since = (_dt.datetime.utcnow() - _dt.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
-        try:
-            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
-            try:
-                rows = con.execute(
-                    "select umo, sum(token_input_other)+sum(token_input_cached)+sum(token_output) "
-                    "from provider_stats where created_at >= ? group by umo",
-                    (since,),
-                ).fetchall()
-            finally:
-                con.close()
-            for umo, total in rows:
-                total = int(total or 0)
-                out["calls"] += 1
-                if str(umo).startswith("douyin:"):
-                    out["douyin"] += total
-                else:
-                    out["qq"] += total
-        except Exception as e:
-            logger.info("[douyin] 读用量统计失败：%s", e)
-        self._token_cache = (_time.time(), out)
-        return out
     # ---------------- 配置 ----------------
     def cfg(self, key: str):
         value = self.config.get(key, DEFAULTS.get(key))
@@ -388,15 +351,14 @@ class DouyinControl(Star):
         return {
             "date": _today(),
             "browse": {"videos": 0},
-            "user": {"videos": 0},
-            "dm": {"turns": 0},
             "share": {"count": 0},
             "like": {"count": 0},
+            # 本地补丁(manual_sched_split_20261228)：手动刷/聊天里手动转赞单独记账，不占定时自主刷额度
+            "manual": {"videos": 0, "sessions": 0, "shares": 0, "likes": 0},
             "last_session_ts": 0,
             "sessions_today": 0,
             "plan": [],
             "plan_date": "",
-            "shares": [],
         }
 
     def load_ledger(self) -> dict:
@@ -407,6 +369,19 @@ class DouyinControl(Star):
                     saved = json.load(f)
                 if saved.get("date") == _today():
                     ledger.update(saved)
+                    # 本地补丁(b09_ledger_fields_20261229)：user/dm/shares 已退役、不再记账；
+                    # 旧账本里残留的这三个顶层键读入后直接丢弃，下次保存自然清掉，其他旧字段原样保留
+                    for _dead in ("user", "dm", "shares"):
+                        ledger.pop(_dead, None)
+                    # 本地补丁(manual_sched_split_20261228)：旧账本没有 manual、或者只存了半截子字典，
+                    # 都按默认 0 补齐，避免缺键
+                    manual = self._blank_ledger()["manual"]
+                    saved_manual = saved.get("manual")
+                    if isinstance(saved_manual, dict):
+                        for key in manual:
+                            if saved_manual.get(key) is not None:
+                                manual[key] = saved_manual[key]
+                    ledger["manual"] = manual
                 else:
                     # 隔日归零，只保留 last_session_ts 之类无意义，直接重开
                     logger.info("[douyin] 跨天，账本归零")
@@ -423,20 +398,31 @@ class DouyinControl(Star):
         except Exception as e:
             logger.warning("[douyin] 写账本失败：%s", e)
 
-    def record(self, kind: str, amount: int = 1) -> dict:
-        """记录一次动作。kind: browse（自主刷）/ user（你发来的）/ dm / share / like。"""
+    def record(self, kind: str, amount: int = 1, manual: bool = False) -> dict:
+        """记录一次动作。kind: browse（刷视频）/ share（转发）/ like（点赞）。
+
+        本地补丁(manual_sched_split_20261228)：manual=True 记到手动账 ledger["manual"]，
+        不占定时自主刷额度；manual=False 才记到定时自主刷的账
+        （browse.videos / share.count / like.count；手动轮次在 _browse_session 里记 manual.sessions）。
+        browse 两种都照旧更新 last_session_ts，会话间隔行为不变。
+        """
         ledger = self.load_ledger()
         if kind == "browse":
-            ledger["browse"]["videos"] += amount
+            if manual:
+                ledger["manual"]["videos"] += amount
+            else:
+                ledger["browse"]["videos"] += amount
             ledger["last_session_ts"] = int(time.time())
-        elif kind == "user":
-            ledger["user"]["videos"] += amount
-        elif kind == "dm":
-            ledger["dm"]["turns"] += amount
         elif kind == "share":
-            ledger["share"]["count"] += amount
+            if manual:
+                ledger["manual"]["shares"] += amount
+            else:
+                ledger["share"]["count"] += amount
         elif kind == "like":
-            ledger["like"]["count"] += amount
+            if manual:
+                ledger["manual"]["likes"] += amount
+            else:
+                ledger["like"]["count"] += amount
         self.save_ledger(ledger)
         return ledger
 
@@ -512,18 +498,13 @@ class DouyinControl(Star):
     def _scheduler_recently_fired(self, window_min: int = 20) -> bool:
         """定时任务（增强计划任务）最近有没有触发过；有就让它在前面。"""
         try:
-            import json as _json
-            import time as _t
-
-            from astrbot.core.star.star_tools import StarTools
-
             base = str(StarTools.get_data_dir("astrbot_plugin_enhanced_scheduler"))
             path = os.path.join(base, "run_logs.json")
             if not os.path.exists(path):
                 return False
-            data = _json.load(open(path, encoding="utf-8"))
+            data = json.load(open(path, encoding="utf-8"))
             rows = data if isinstance(data, list) else (data.get("logs") or [])
-            now = _t.time()
+            now = time.time()
             for r in rows[-20:]:
                 ts = float((r or {}).get("time") or 0)
                 if ts and now - ts < window_min * 60:
@@ -578,33 +559,81 @@ class DouyinControl(Star):
             return True
         return not bool(getattr(self, "_material_mode", False))
 
-    def _token_align_text(self) -> str:
-        s = self._platform_tokens()
-        total = s["douyin"] + s["qq"]
+    # 本地补丁(statuslogin_20261229)：「抖音状态」追加登录结果——
+    # 上次扫码记录只读 status.json（历史），当前登录态另向桥 /health 短查（实时）。
+    def _last_login_record_text(self) -> str:
+        """只读登录工作目录的 status.json，回报上次扫码的历史记录；绝不写文件。"""
+        try:
+            path = os.path.join(self._bridge_workdir(), "status.json")
+            with open(path, encoding="utf-8-sig") as f:
+                data = json.load(f)
+            mtime = os.path.getmtime(path)
+        except FileNotFoundError:
+            return "上次扫码记录：没有"
+        except Exception:
+            return "上次扫码记录：读不到（文件损坏或正在写入）"
+        try:
+            if not isinstance(data, dict):
+                return "上次扫码记录：读不到（文件损坏或正在写入）"
+            ok = data.get("ok")
+            reason = data.get("reason")
+            reason = reason.strip() if isinstance(reason, str) else ""
+            if ok is True and reason == "scanned":
+                result = "扫码成功（scanned）"
+            elif ok is True and reason == "already_logged_in":
+                result = "启动时已有登录态（already_logged_in）"
+            elif ok is False and reason == "timeout":
+                result = "等待扫码超时（timeout）"
+            elif reason:
+                result = f"其他结果（ok={ok}，reason={reason}）"
+            else:
+                result = f"结果未知（ok={ok}）"
+            started = data.get("time")
+            started = str(started).strip() if started not in (None, "") else "未知"
+            written = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+            cookies = data.get("cookies")
+            cookies = "未知" if cookies is None else str(cookies)
+        except Exception:
+            return "上次扫码记录：读不到（文件损坏或正在写入）"
         return (
-            f"token（AstrBot 近 24 小时）：抖音 {s['douyin']:,}，"
-            f"QQ {s['qq']:,}，合计 {total:,}"
+            f"上次扫码记录（历史）：{result}；开始于 {started}，"
+            f"写入于 {written}，cookies {cookies}；不代表当前登录态"
         )
+
+    async def _current_login_text(self) -> str:
+        """向桥 /health 短查一次当前登录态；失败只如实回报，不抛错、不触发任何动作。"""
+        try:
+            data = await self._bridge_get("/health", timeout=3)
+        except Exception:
+            return "桥当前登录态：查询失败（桥连不上、忙或异常）"
+        if isinstance(data, dict) and data.get("ok") is True:
+            if data.get("logged_in") is True:
+                return "桥当前登录态：已登录"
+            if data.get("logged_in") is False:
+                return "桥当前登录态：未登录"
+        return "桥当前登录态：查询失败（桥连不上、忙或异常）"
 
     def status_text(self) -> str:
         ledger = self.load_ledger()
+        m = ledger.get("manual") or {}
         lines = [
             "【抖音自主行为 · 今日状态】",
             f"自主刷：{ledger['browse']['videos']}/{self.cfg_int('daily_max_videos')} 条",
-            f"你发来的：{ledger.get('user', {}).get('videos', 0)} 条（不占自主刷额度）",
             f"分享：{ledger['share']['count']}/{self.cfg_int('daily_max_shares')} 条",
             f"点赞：{ledger['like']['count']}/{self.cfg_int('like_per_day') or self.cfg_int('daily_max_shares')} 次（随转发）",
+            f"手动刷：{m.get('videos', 0)} 条 / {m.get('sessions', 0)} 轮，转发 {m.get('shares', 0)} 次，点赞 {m.get('likes', 0)} 次（不占定时额度）",
             f"今日计划还剩：{len(ledger.get('plan') or [])} 次自主刷",
-            self._token_align_text(),
             f"高峰时段：{'是，暂停中' if self.in_peak() else '否'}",
             f"活动时段：{'是' if self.in_active_hours() else '否'}",
         ]
         ok, reason = self.can_browse()
         lines.append(f"现在能不能刷：{'能' if ok else '不能 —— ' + reason}")
+        lines.append(self._last_login_record_text())
         return "\n".join(lines)
 
     # ---------------- 指令 ----------------
 
+    @filter.permission_type(PermissionType.ADMIN)
     @filter.command("抖音查私信")
     async def cmd_dm_check(self, event: AstrMessageEvent):
         """手动查一次私信，用于排查（轮询本身由平台适配器负责）。"""
@@ -638,20 +667,23 @@ class DouyinControl(Star):
         ledger = self.load_ledger()
         # 本地补丁(roundreport_20261205)：连轮数一起报——以前只有条数，看不出跑了几轮，
         # 空转那几轮也看不出来（今日累计条数是全天数，不是这一轮的）。
+        # 本地补丁(manual_sched_split_20261228)：手动刷的账和定时自主刷的账分开报，手动不占定时额度。
+        m = ledger.get("manual") or {}
         yield event.plain_result(
             f"刷完了。本轮 {int(done_now or 0)} 条；"
-            f"今日 {ledger['browse']['videos']} 条 / {int(ledger.get('sessions_today', 0) or 0)} 轮，"
+            f"手动刷账：今日 {m.get('videos', 0)} 条 / {int(m.get('sessions', 0) or 0)} 轮，"
+            f"转发 {m.get('shares', 0)} 次，点赞 {m.get('likes', 0)} 次（不占定时额度）；"
+            f"定时自主刷账：今日 {ledger['browse']['videos']} 条 / {int(ledger.get('sessions_today', 0) or 0)} 轮，"
             f"转发 {ledger['share']['count']} 次，点赞 {ledger['like']['count']} 次"
         )
 
+    @filter.permission_type(PermissionType.ADMIN)
     @filter.command("抖音状态")
     async def cmd_status(self, event: AstrMessageEvent):
-        yield event.plain_result(self.status_text())
-
-    @filter.command("抖音重置")
-    async def cmd_reset(self, event: AstrMessageEvent):
-        self.save_ledger(self._blank_ledger())
-        yield event.plain_result("今日账本已清零（条数、分享、点赞、token 全部归零）。")
+        # 本地补丁(statuslogin_20261229)：原有状态（末尾已带上次扫码历史）+ 桥当前登录态（实时）。
+        text = self.status_text()
+        login_line = await self._current_login_text()
+        yield event.plain_result(text + "\n" + login_line)
 
     # ---------------- 标题 → modal_id ----------------
 
@@ -804,15 +836,13 @@ class DouyinControl(Star):
         except Exception:
             return "down"
 
-    async def _bridge_alive(self) -> bool:
-        return (await self._bridge_fail_kind()) == "ok"
-
     async def _spawn_bundled_bridge(self) -> None:
         """拉起收编版桥（bridgepkg/service.py）：独立进程，与 AstrBot 解耦。
 
         本地补丁(bridgebundle_20261203)：桥不在线时由守护循环调用；
         外部桥活着时永远走不到这里。首次部署会先补装 playwright 的 Chromium。
         """
+        import asyncio
         import anyio
         import subprocess
 
@@ -821,18 +851,15 @@ class DouyinControl(Star):
         os.makedirs(os.path.join(base, "logs"), exist_ok=True)
         marker = os.path.join(base, ".pw_ok")
         if not os.path.exists(marker):
-            logger.info("[douyin] 首次拉起内置桥：检查/安装 playwright Chromium（可能要几分钟）")
-
-            def _install():
-                subprocess.run(
-                    [sys.executable, "-m", "playwright", "install", "chromium"],
-                    timeout=3600,
-                    capture_output=True,
-                )
-
-            await anyio.to_thread.run_sync(_install)
-            with open(marker, "w", encoding="utf-8") as f:
-                f.write("ok\n")
+            # 本地补丁(chromium_install_20261229)：安装改为后台任务，不阻塞守护循环；
+            # 本轮不拉桥，等装好写好 .pw_ok 后由下一轮守护再拉起。
+            task = getattr(self, "_pw_install_task", None)
+            if task is not None and not task.done():
+                logger.info("[douyin] Chromium 仍在后台安装，等装好再拉起桥")
+                return
+            logger.info("[douyin] 首次拉起内置桥：后台安装 playwright Chromium（可能要几分钟，不阻塞守护）")
+            self._pw_install_task = asyncio.create_task(self._install_chromium(marker))
+            return
         logf = open(os.path.join(base, "logs", "spawn.log"), "ab")
 
         def _spawn():
@@ -862,6 +889,66 @@ class DouyinControl(Star):
             self._bridge_port(),
             base,
         )
+
+    async def _install_chromium(self, marker: str) -> bool:
+        """本地补丁(chromium_install_20261229)：后台安装 playwright Chromium。
+
+        仅当安装命令返回码为 0 时才写 .pw_ok；非零、超时或异常都只记 warning，
+        不写标记，由下一轮守护重新起任务重试。
+        """
+        import anyio
+        import subprocess
+
+        label = "[douyin] playwright Chromium 安装"
+
+        def _tail(raw) -> str:
+            if raw is None:
+                return ""
+            if isinstance(raw, (bytes, bytearray)):
+                text = bytes(raw).decode("utf-8", errors="replace")
+            else:
+                text = str(raw)
+            return text[-500:]
+
+        def _install():
+            return subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                timeout=3600,
+                capture_output=True,
+            )
+
+        try:
+            res = await anyio.to_thread.run_sync(_install)
+        except subprocess.TimeoutExpired as e:
+            logger.warning(
+                "%s超时（timeout=%s 秒），stderr 尾部：%s",
+                label,
+                getattr(e, "timeout", None),
+                _tail(getattr(e, "stderr", None)),
+            )
+            return False
+        except Exception as e:
+            logger.warning("%s异常：%r", label, e)
+            return False
+
+        rc = getattr(res, "returncode", None)
+        if rc != 0:
+            logger.warning(
+                "%s失败：退出码 %s，stderr 尾部：%s",
+                label,
+                rc,
+                _tail(getattr(res, "stderr", None)),
+            )
+            return False
+
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("ok\n")
+        except Exception as e:
+            logger.warning("%s成功但写标记失败（%s）：%r", label, marker, e)
+            return False
+        logger.info("%s成功：退出码 0，已写标记 %s", label, marker)
+        return True
 
     async def _bridge_login_start(self) -> str:
         """拉起扫码登录窗口（不阻塞）；登录态落在 _bridge_workdir/profile。"""
@@ -932,34 +1019,6 @@ class DouyinControl(Star):
 
         return await anyio.to_thread.run_sync(call)
 
-    async def tool_browse(self, event: AstrMessageEvent, count: int = 5):
-        """刷抖音推荐流，返回若干条视频的标题、作者、点赞数和时长。
-
-        Args:
-            count(number): 这次要看多少条，默认 5，最多 20
-        """
-        count = max(1, min(int(count or 5), 20))
-        ok, reason = self.can_browse(manual=True)
-        if not ok:
-            return f"现在不能刷：{reason}"
-        try:
-            data = await self._bridge_get(f"/feed?n={count}")
-        except Exception as e:
-            return f"抖音桥连不上：{e}（先确认 9003 端口的服务在跑）"
-
-        items = data.get("items") or []
-        if not items:
-            return "这次没刷到内容（可能是登录掉了或页面结构变了）。"
-
-        # 本地补丁(manual_nofee_20261129)：她只是拉清单看看，不算「看过」，
-        # 既不扣当日额度，也不推进 40 分钟间隔（真正看完由 _browse_session 记账）。
-        logger.info("[douyin] 手动刷清单 %d 条（不计额度）", len(items))
-        self._cache_feed(items)
-        lines = ["刷到这些："]
-        for i, it in enumerate(items, 1):
-            lines.append(f"{i}. {str(it.get('title',''))[:70]}（{it.get('likes','')} 赞）")
-        return "\n".join(lines)
-
     # 本地补丁(browse_now_20261129)：让她自己能主动触发一轮完整的自主刷。
     @filter.llm_tool(name="douyin_browse_now")
     async def tool_browse_now(self, event: AstrMessageEvent):
@@ -1013,7 +1072,6 @@ class DouyinControl(Star):
         items = data.get("items") or []
         if not items:
             return f"「{name}」这个会话没有读到消息。"
-        self.record("dm", 1)
         lines = [f"「{name}」最近的消息（按时间顺序）："]
         for m in items:
             who = "我" if m.get("isMine") else "对方"
@@ -1030,9 +1088,6 @@ class DouyinControl(Star):
         """
         if not self.cfg_bool("dm_reply_enabled"):
             return "私信自动回复已关闭，没发。"
-        # 如果传的是抖音号，换成界面上的昵称
-        if name.strip().isdigit():
-            name = str(self.cfg("share_target_name") or name)
         allow = [str(x) for x in self.cfg_list("dm_allow_list")]
         if allow and not any(a in name for a in allow):
             return f"「{name}」不在允许回复的名单里，没发。"
@@ -1057,7 +1112,7 @@ class DouyinControl(Star):
         except Exception as e:
             return f"点赞失败：{e}"
         if data.get("liked"):
-            self.record("like", 1)
+            self.record("like", 1, manual=self._share_manual())
             return f"赞了：{data.get('title','')[:40]}（{data.get('before')} → {data.get('after')}）"
         return f"点了，但数字没变（可能是万级显示看不出）：{data.get('title','')[:40]}"
 
@@ -1232,17 +1287,30 @@ class DouyinControl(Star):
             return f"评论转发失败：{e}"
         if not data.get("ok"):
             return f"评论转发没成功：{data.get('error') or data}"
-        self.record("share", 1)
-        if not getattr(self, "_material_mode", False):
-            try:
-                self._spawn_remember(
-                    title,
-                    f"转了 {data.get('author','')} 的评论：{str(data.get('text',''))[:200]}",
-                )
-            except Exception:
-                pass
+        self.record("share", 1, manual=self._share_manual())
         self._notify_decision(("comment", title))
         return f"把 {data.get('author','')} 的评论「{data.get('text','')}」转发给 {target_name} 了。"
+
+    @filter.llm_tool(name="douyin_comment")
+    async def tool_comment(self, event: AstrMessageEvent, title: str, text: str):
+        """在刚刷到的这条视频的作品评论区发一条普通评论，不 @ 人。
+
+        Args:
+            title(string): 用最近一轮自主刷材料里的视频标题
+            text(string): 要发的评论
+        """
+        if not getattr(self, "_material_mode", False) or not text.strip():
+            return "没发评论：只能在当前自主刷材料轮使用，评论不能为空。"
+        mid = self._material_mid_for(title)
+        if not mid:
+            return "没发评论：标题不是当前自主刷材料里的视频。"
+        try:
+            data = await self._bridge_post(
+                "/comment_video", {"modal_id": mid, "text": text.strip()}, timeout=150
+            )
+        except Exception as e:
+            return f"发评论失败：{e}"
+        return f"已评论：「{text.strip()[:80]}」" if data.get("ok") else f"发评论失败：{data.get('error')}"
 
     @filter.llm_tool(name="douyin_share")
     async def tool_share(self, event: AstrMessageEvent, title: str):
@@ -1297,19 +1365,13 @@ class DouyinControl(Star):
         # 点赞已经在桥里、在同一个弹窗内完成，这里只记账
         liked = ""
         if data.get("liked"):
-            self.record("like", 1)
+            self.record("like", 1, manual=self._share_manual())
             liked = "，顺手点了赞"
 
-        self.record("share", 1)
+        self.record("share", 1, manual=self._share_manual())
         # 报「实际转出去的是什么」时以我们请求的那条为准：
         # 按 modal_id 直开的情况下，页面里抓来的 desc 常常是上一屏留下的旧内容。
         actual = str(data.get("wanted") or title or data.get("shared_desc") or "")[:60]
-        # 自主轮次里材料已经发过，不再追加提醒
-        if not material_mode:
-            try:
-                self._spawn_remember(title, actual or "（内容待补）")
-            except Exception:
-                pass
         self._notify_decision(("video", title))
         return (
             f"分享给 {target_name} 了{liked}。"
@@ -1363,8 +1425,26 @@ class DouyinControl(Star):
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def _shared_tag(self, event: AstrMessageEvent):
         """给 QQ 侧消息加【QQ】前缀；其它平台原样放行。"""
+        self._note_user_chat(event)
         if self.shared is not None:
             self.shared.tag(event)
+
+    def _note_user_chat(self, event: AstrMessageEvent) -> None:
+        """本地补丁(chatquiet_20261217)：记下真实 QQ 用户发言时间。
+
+        只认 aiocqhttp 平台的入站消息；增强计划任务伪造的 <scheduled_task>
+        不算“用户在说话”，抖音事件也不算。写失败一律忽略，不影响消息处理。
+        """
+        try:
+            # 本地补丁(a29_20261229)：平台名统一取 douyin_control_shared.QQ_PLATFORM。
+            if str(event.get_platform_name() or "") != _mod_s.QQ_PLATFORM:
+                return
+            text = str(getattr(event, "message_str", "") or "").lstrip()
+            if text.startswith("<scheduled_task>"):
+                return
+            self._last_user_chat_ts = time.time()
+        except Exception:
+            pass
 
     # ---------------- 外部平台直接发来的视频文件 ----------------
 
@@ -1408,6 +1488,7 @@ class DouyinControl(Star):
         if p and os.path.isfile(p):
             return p
         if raw.lower().startswith(("http://", "https://")):
+            p = ""
             try:
                 import tempfile as _tf
                 import urllib.request as _ur
@@ -1416,17 +1497,26 @@ class DouyinControl(Star):
                 fd, p = _tf.mkstemp(prefix="extvideo_", suffix=".mp4")
                 os.close(fd)
                 with _ur.urlopen(req, timeout=120) as r, open(p, "wb") as f:
-                    left = 300 * 1024 * 1024
+                    left = EXTERNAL_VIDEO_MAX_BYTES
                     while True:
                         chunk = r.read(1024 * 1024)
                         if not chunk:
                             break
                         left -= len(chunk)
                         if left < 0:
-                            raise ValueError("视频超过 300MB")
+                            raise ValueError(
+                                "视频超过 %dMB" % (EXTERNAL_VIDEO_MAX_BYTES // (1024 * 1024))
+                            )
                         f.write(chunk)
                 return p
             except Exception as e:
+                # 本地补丁(a33_20261229)：只清理本次 mkstemp 的半截文件，避免失败留下 extvideo_*.mp4。
+                # （base64 分支与其他临时文件清理不在本次范围，未改。）
+                if p:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
                 logger.warning("[douyin] 外部视频下载失败：%s", e)
                 return ""
         return ""
@@ -1465,26 +1555,6 @@ class DouyinControl(Star):
                 if p and os.path.isfile(p):
                     if os.path.splitext(p)[1].lower() in self._VIDEO_EXTS:
                         return p
-        # 兜底：AstrBot 收到视频常落到 data/temp/media_video_*.mp4，取 3 分钟内最新的
-        try:
-            import glob as _glob
-            import time as _time
-
-            _data = os.path.dirname(os.path.dirname(self.data_dir))
-            _tmp = os.path.join(_data, "temp")
-            _cands = sorted(
-                _glob.glob(os.path.join(_tmp, "media_video_*.mp4")),
-                key=os.path.getmtime,
-                reverse=True,
-            )
-            if _cands and _time.time() - os.path.getmtime(_cands[0]) < 180:
-                logger.info(
-                    "[douyin] 组件里没给可用路径，改用 temp 里最新的视频：%s",
-                    os.path.basename(_cands[0]),
-                )
-                return _cands[0]
-        except Exception as _e:
-            logger.warning("[douyin] temp 兜底失败：%s", _e)
         if seen:
             logger.info("[douyin] 消息里有文件但没解析出视频：%s", seen)
         return ""
@@ -1666,7 +1736,7 @@ class DouyinControl(Star):
             size = os.path.getsize(path)
         except Exception:
             size = 0
-        if size <= 0 or size > 300 * 1024 * 1024:
+        if size <= 0 or size > EXTERNAL_VIDEO_MAX_BYTES:
             logger.warning("[douyin] 外部视频大小异常（%s 字节），跳过：%s", size, path)
             return
 
@@ -1685,6 +1755,7 @@ class DouyinControl(Star):
 
         self._emit_video_card(event, res, view)
 
+    @filter.permission_type(PermissionType.ADMIN)
     @filter.regex(r"^\s*/?(合并上下文)\s*$")
     async def cmd_shared_merge(self, event: AstrMessageEvent):
         event.stop_event()
@@ -1695,8 +1766,10 @@ class DouyinControl(Star):
         # 配了绑定身份，抖音消息生来就在那个对话里，改面板即生效。
         if not self.shared.bound:
             yield event.plain_result(
-                "还没绑定身份：先在面板「⑥ 上下文｜要合并的 QQ 会话」里填"
-                "你的 QQ 会话（格式 平台:私聊:对方ID），改完即生效，不用重启。"
+                "还没绑定身份：先在面板「⑥ 上下文｜抖音绑定的身份会话」里填"
+                "你的 QQ 会话（格式 平台:FriendMessage:对方ID 或 平台:GroupMessage:对方ID；"
+                "私聊填 FriendMessage、群聊填 GroupMessage，类型名要用英文），"
+                "改完即生效，不用重启。"
             )
             return
         yield event.plain_result(
@@ -1704,6 +1777,7 @@ class DouyinControl(Star):
             "的身份进同一份对话，无需切换指针。"
         )
 
+    @filter.permission_type(PermissionType.ADMIN)
     @filter.regex(r"^\s*/?(上下文状态)\s*$")
     async def cmd_shared_status(self, event: AstrMessageEvent):
         event.stop_event()
@@ -1821,31 +1895,79 @@ class DouyinControl(Star):
                 if not plan:
                     continue
                 now = _time.time()
-                due = [t for t in plan if t <= now]
+                due = sorted(t for t in plan if t <= now)
                 if not due:
+                    continue
+                # 本地补丁(chatquiet_20261217)：最近3分钟你还在和 bot 说话，
+                # 到点的计划先挂着不划掉；等连续静默满3分钟，原来的点自然到期执行。
+                quiet_left = self._chat_quiet_left(now)
+                if quiet_left > 0:
+                    if now - self._last_chat_defer_log_ts >= 60:
+                        logger.info(
+                            "[douyin] 你最近3分钟内还在和bot说话，自主刷顺延（约 %d 秒后再看）",
+                            int(quiet_left) + 1,
+                        )
+                        self._last_chat_defer_log_ts = now
+                    continue
+                # 本地补丁(chatquiet_20261217)：顺延后可能撞上上一轮的会话间隔。
+                # 这种时间性的阻塞不丢掉轮次，整批挪到间隔满足之后，排到后面去。
+                gap_seconds = max(1, self.cfg_int("session_gap_minutes")) * 60
+                ledger = self.load_ledger()
+                last = int(ledger.get("last_session_ts") or 0)
+                if gap_seconds > 0 and last and now < last + gap_seconds:
+                    retry_at = last + gap_seconds + 2
+                    moved = [retry_at + i * gap_seconds for i in range(len(due))]
+                    ledger["plan"] = sorted([t for t in plan if t > now] + moved)
+                    self.save_ledger(ledger)
+                    logger.info(
+                        "[douyin] 距上次会话间隔未到，%d 个到点计划顺延到 %s",
+                        len(due),
+                        ", ".join(
+                            datetime.fromtimestamp(t).strftime("%H:%M") for t in moved
+                        ),
+                    )
                     continue
                 ok, reason = self.can_browse()
                 if not ok:
                     # 本地补丁(replan_20261201)：被挡的到点直接划掉，
                     # 别每 60 秒重试刷日志（11-30 刷了 502 条）。
                     logger.info("[douyin] 到点但不能刷：%s，本点跳过", reason)
-                    ledger = self.load_ledger()
                     ledger["plan"] = [t for t in plan if t > now]
                     self.save_ledger(ledger)
                     continue
                 if self._scheduler_recently_fired():
                     logger.info("[douyin] 定时任务刚发过话，这次自主刷让路（本点跳过）")
-                    ledger = self.load_ledger()
                     ledger["plan"] = [t for t in plan if t > now]
                     self.save_ledger(ledger)
                     continue
-                # 把到点的那次从计划里划掉
+                # 把到点的那次从计划里划掉。若攒了多个到点（例如你聊了很久），
+                # 本轮只跑最早的一个，其余按会话间隔顺到后面，不一次丢光。
                 ledger = self.load_ledger()
-                ledger["plan"] = [t for t in plan if t > now]
+                future = [t for t in plan if t > now]
+                if len(due) > 1:
+                    extra = [now + i * gap_seconds for i in range(1, len(due))]
+                    future.extend(extra)
+                    logger.info(
+                        "[douyin] 顺延积压 %d 轮：先跑本轮，其余排到 %s",
+                        len(due) - 1,
+                        ", ".join(
+                            datetime.fromtimestamp(t).strftime("%H:%M") for t in extra
+                        ),
+                    )
+                ledger["plan"] = sorted(future)
                 self.save_ledger(ledger)
                 await self._browse_session()
             except Exception as e:
                 logger.warning("[douyin] 调度出错：%s", e)
+
+    def _chat_quiet_left(self, now: float | None = None, seconds: float | None = None) -> float:
+        """本地补丁(chatquiet_20261217)：距离连续静默满指定秒数还差几秒。"""
+        now = time.time() if now is None else now
+        quiet = CHAT_QUIET_SECONDS if seconds is None else seconds
+        last = float(getattr(self, "_last_user_chat_ts", 0.0) or 0.0)
+        if last <= 0:
+            return 0.0
+        return max(0.0, last + quiet - now)
 
     async def _watch_url(self, url: str, view: str = "describe") -> dict:
         """下载并理解一条视频（画面 + 音频 + 视觉描述）。
@@ -1892,17 +2014,7 @@ class DouyinControl(Star):
                     self.data_dir, "browse_frames", time.strftime("%Y%m%d"), slot or "video"
                 )
             self._material_sheets = []
-            # 拼图张数上限：转述走 browse_material_max_images（150 张），
-            # 看图走 browse_material_look_max_images（50 张）
-            _cap_key = (
-                "browse_material_look_max_images"
-                if want_sheets
-                else "browse_material_max_images"
-            )
-            try:
-                _max_sheets = int(self.cfg_int(_cap_key))
-            except Exception:
-                _max_sheets = 50 if want_sheets else 150
+            # 拼图张数上限由 videovision 内部固定：转述 70 张、看图 50 张，这里不再传
             try:
                 res = videovision.watch(
                     url,
@@ -1911,8 +2023,6 @@ class DouyinControl(Star):
                     keep_sheets=want_sheets,
                     sheet_dir=sheet_dir,
                     describe=(_view != "look"),
-                    max_sheets=_max_sheets,
-                    frames_mode=str(self.cfg("browse_frames_mode") or "adaptive"),
                 )
             except TypeError as _e:
                 # 本地补丁(viewmode_20261128)：重载插件不会重新 import 顶层 videovision 模块，
@@ -1978,8 +2088,6 @@ class DouyinControl(Star):
             limit = 2
         else:
             limit = max(1, min(remain, (remain + rounds_left - 1) // rounds_left))
-            if limit <= 0:
-                return
         data = await self._bridge_get(f"/feed?n={limit}")
         items = data.get("items") or []
         if not items:
@@ -1988,7 +2096,12 @@ class DouyinControl(Star):
         self._cache_feed(items)
         # 本地补丁(quota_20261128)：抓到多少条不再直接记账，改成真正看完一条记一条
         ledger = self.load_ledger()
-        ledger["sessions_today"] = int(ledger.get("sessions_today", 0)) + 1
+        # 本地补丁(manual_sched_split_20261228)：手动轮只加手动轮次，定时轮才加 sessions_today；
+        # 记账时机照旧（仍然在这里提前加，用户说记早了不用管）。
+        if manual:
+            ledger["manual"]["sessions"] = int(ledger["manual"].get("sessions", 0)) + 1
+        else:
+            ledger["sessions_today"] = int(ledger.get("sessions_today", 0)) + 1
         self.save_ledger(ledger)
 
         # 本地补丁(nosharegate_20261205)：时间表那轮照旧受转发/转评论额度拦（满了就不刷），
@@ -2051,33 +2164,51 @@ class DouyinControl(Star):
 
                 comments = []
                 try:
+                    # 本地补丁(a34_20261229)：抓/投条数读面板 comments_fetch_count / comments_hot_count，
+                    # 日志按实际设置打印（comments_hot_count<=0 表示全量投）。
+                    try:
+                        want = max(1, self.cfg_int("comments_fetch_count"))
+                    except Exception:
+                        want = 20
+                    try:
+                        hot = self.cfg_int("comments_hot_count")
+                    except Exception:
+                        hot = 5
+                    hot_desc = (
+                        f"前 {hot} 条" if hot > 0
+                        else ("全部（0=全量）" if hot == 0 else f"全部（{hot}，非正数=全量）")
+                    )
                     cdata = await self._bridge_get(
-                        f"/comments_by_id?modal_id={urllib.parse.quote(mid)}&n=20"
+                        f"/comments_by_id?modal_id={urllib.parse.quote(mid)}&n={want}"
                     )
                     _items = (cdata or {}).get("items") or []
-                    logger.info("[douyin] 评论抓到 %d 条（要 20 条）", len(_items))
-                    comments = sorted(
+                    logger.info("[douyin] 评论抓到 %d 条（要 %d 条）", len(_items), want)
+                    ranked = sorted(
                         _items,
                         key=lambda c: _likes_num((c or {}).get("likes")),
                         reverse=True,
-                    )[:5]
-                    logger.info("[douyin] 热评取前 %d 条", len(comments))
+                    )
+                    comments = ranked if hot <= 0 else ranked[:hot]
+                    logger.info("[douyin] 热评保留 %d 条（设置：%s）", len(comments), hot_desc)
                 except Exception as e:
                     logger.info("[douyin] 评论没取到：%s", e)
 
                 # 本地补丁(post_20261128)：图文作品的措辞不一样
-                await self._deliver_material(
+                delivered = await self._deliver_material(
                     title,
                     mid,
                     watched,
                     comments,
                     is_post=bool((info.get("raw") or {}).get("is_post")),
                 )
+                if not delivered:
+                    break
                 got = await self._wait_decision(timeout)
                 logger.info("[douyin] 她的决定：%s", (got[0] if got else "没说/超时"))
                 done += 1
                 # 本地补丁(quota_20261128)：成功看完才计入当日额度
-                self.record("browse", 1)
+                # 本地补丁(manual_sched_split_20261228)：手动轮记手动条数，定时轮记定时条数
+                self.record("browse", 1, manual=manual)
                 refill_guard = 0
         finally:
             self._material_mode = False
@@ -2102,7 +2233,7 @@ class DouyinControl(Star):
         watched: str,
         comments,
         is_post: bool = False,
-    ) -> None:
+    ) -> bool:
         """把一条视频的观察材料作为一条消息投给她。不生成任何感想。"""
         self._material_title = str(title or "")
         self._material_mid = str(mid or "")
@@ -2158,24 +2289,36 @@ class DouyinControl(Star):
         hot = [h for h in hot if h]
         if hot:
             lines.append("热评：")
-            for n, h in enumerate(hot[:5], 1):
+            for n, h in enumerate(hot, 1):
                 lines.append(f" {n}. {h[:80]}")
         lines.append("")
         lines.append("（看完自己决定：")
+        # 本地补丁(comment_voice_20261226)：观看/分享前允许参考评论区说法；只改同转发后补话的提示，视频与图文共用。
         if self.cfg_bool("comment_share_enabled"):
-            lines.append(" 想转 → 先调 douyin_share（或 douyin_share_comment 转某条评论），转完再补一句。")
+            lines.append(" 想转 → 先调 douyin_share（或 douyin_share_comment 转某条评论），转完可以选择补一句，可以学学评论区的说话方式，不补就调no_reply。")
         else:
-            lines.append(" 想转 → 先调 douyin_share 转视频本体，转完再补一句（评论转发已在设置里关掉）。")
-        lines.append(" 不想转 → 直接调 no_reply，别发表任何感想。")
-        lines.append(" 只有转发的那次才补话，不转发就别开口。）")
+            lines.append(" 想转 → 先调 douyin_share 转视频本体（评论转发已在设置里关掉），转完可以选择补一句，可以学学评论区的说话方式，不补就调no_reply。")
+        lines.append(" 不想转 → 直接调 no_reply。")
+        lines.append(" 只有转发的那次才补话，不转发就别开口。")
+        lines.append(" 想在评论区发评论→调 douyin_comment。")
+        lines.append(" 如果看见有趣的玩梗方式，用angel_remember记一笔）")
         note = "\n".join(lines)
+        # 本地补丁(lastminute_20261223)：定时自主刷在真正交给 bot 前再查最近60秒。
+        # 有真实 QQ 发言就放弃本轮：不注入、不等她决定、不记账；手动刷不受影响。
+        if not bool(getattr(self, "_round_manual", False)) and self._chat_quiet_left(
+            seconds=MATERIAL_QUIET_SECONDS
+        ) > 0:
+            logger.info("[douyin] 投材料前发现你最近60秒内发过 QQ 消息，本轮不投、提前收工")
+            return False
         try:
             if not await self._inject_douyin_event(note, images=images):
                 logger.warning("[douyin] 没有 douyin 平台实例，材料投不出去")
-                return
+                return False
             logger.info("[douyin] 材料已投进会话：%s", title[:30])
         except Exception as e:
             logger.warning("[douyin] 投材料失败：%s", e)
+            return False
+        return True
 
     def _material_mid_for(self, title: str) -> str:
         """她给的是不是当前这条材料的标题；是就返回它的 modal_id。"""
@@ -2317,28 +2460,14 @@ class DouyinControl(Star):
         # 本地补丁(idty_20261204)：注入事件同样做身份统一覆写，自主刷的材料
         # 与私信进同一个对话；未配置/格式不对时保持抖音原生 umo。
         try:
-            _parts = str(self.cfg("shared_qq_umo") or "").strip().split(":", 2)
-            if (
-                len(_parts) == 3
-                and _parts[0].strip()
-                and _parts[1] in ("FriendMessage", "GroupMessage")
-                and _parts[2].strip()
-            ):
-                ev.unified_msg_origin = ":".join(_parts)
+            # 本地补丁(a29_20261229)：校验统一到 douyin_control_shared.valid_session_str，语义不变。
+            _u = str(self.cfg("shared_qq_umo") or "").strip()
+            if _mod_s.valid_session_str(_u):
+                ev.unified_msg_origin = _u
         except Exception as e:
             logger.warning("[douyin] 注入事件身份统一覆写失败：%s", e)
         inst.commit_event(ev)
         return True
-
-    def _spawn_remember(self, title: str, content: str, reason: str = "", comments=None) -> None:
-        """本地补丁(rememberretire_20261204)：转发后补看提醒整条退役。
-
-        原本转发成功后开后台任务补看（下载+评论，白烧钱），再把"你刚转了条
-        抖音视频…"提醒注入会话叫醒她补一句。主人 2026-12-04 拍板用不上了，
-        整条链停掉：这里直接返回，后台什么都不跑。函数保留是为了不动两处
-        调用点（tool_share / 评论转发成功后）。
-        """
-        return
 
     def _clean_title(self, title: str) -> str:
         """剥出标题行。本地补丁(fmtalign_20261204)：逻辑收进共用模块，
@@ -2355,6 +2484,3 @@ class DouyinControl(Star):
             except Exception:
                 pass
         self._sched_task = None
-
-
-

@@ -48,7 +48,6 @@ HOME = "https://www.douyin.com/?recommend=1&from_nav=1"
 MSG_ENTRY = '[data-e2e="im-entry"]'
 DM_PANEL = '[data-e2e="im-dialog"]'
 CONV_ITEM = '[data-e2e="conversation-item"]'
-CARD = '[data-e2e="alink-item"]'
 
 
 def log(*a):
@@ -64,9 +63,6 @@ def log(*a):
         pass
 
 
-QUIET_SECONDS = 60   # 页面操作结束后，这段时间内私信也不许碰页面
-
-
 def _busy_guard(fn):
     """页面操作期间支起「忙」标记，让私信轮询别来动页面。
 
@@ -80,10 +76,6 @@ def _busy_guard(fn):
             return fn(self, *a, **kw)
         finally:
             self._busy = max(0, int(getattr(self, "_busy", 1)) - 1)
-            try:
-                self._busy_until = time.time() + QUIET_SECONDS
-            except Exception:
-                pass
 
     try:
         wrapper.__name__ = fn.__name__
@@ -100,8 +92,6 @@ class DouyinBridge:
         self.ctx = None
         self.page: Page | None = None
         self._cards: dict[str, dict] = {}
-        self._cards_at: float = 0.0
-        self._title_ids: dict[str, str] = {}
 
     # ---------- 生命周期 ----------
 
@@ -113,7 +103,9 @@ class DouyinBridge:
             headless=self.headless,
             viewport={"width": 1280, "height": 900},
             args=["--disable-blink-features=AutomationControlled",
-                  "--window-position=2000,2000"],
+                  "--window-position=2000,2000"]
+                 # 本地补丁(startmin_20261219)：后台启动时直接最小化，不弹到屏幕上。
+                 + (["--start-minimized"] if sys.platform == "win32" and not self.headless else []),
             locale="zh-CN",
         )
         self.ctx.add_init_script(
@@ -186,29 +178,6 @@ class DouyinBridge:
         return cands;
     }"""
 
-    @staticmethod
-    def _parse_card(text: str) -> dict:
-        lines = [x.strip() for x in text.split("\n") if x.strip()]
-        duration = next((x for x in lines if re.match(r"^\d{1,2}:\d{2}$", x)), "")
-        likes = ""
-        desc = ""
-        for x in lines:
-            if re.match(r"^\d+(\.\d+)?万?$", x) and not likes:
-                likes = x
-                continue
-            if x.startswith("@") or x.startswith("·"):
-                continue
-            if len(x) > len(desc) and not re.match(r"^\d{1,2}:\d{2}$", x):
-                desc = x
-        author = next((x for x in lines if x.startswith("@")), "")
-        date = ""
-        for x in lines:
-            if "·" in x:
-                date = x.lstrip("· ").strip()
-                break
-        return {"duration": duration, "likes": likes, "desc": desc,
-                "author": author, "date": date}
-
     def _is_busy(self) -> bool:
         """只有正在操作页面时才算忙（刷视频/转发/读评论）。
 
@@ -231,12 +200,12 @@ class DouyinBridge:
             pass
 
     def _settle_dm(self, name: str = "") -> None:
-        """开作品页后主动把私信监听装一遍，关掉面板，再回去点分享。
+        """开作品页后主动把私信监听装一遍（面板保持开着），再回去点分享。
 
         页面一跳转，window.__dy_watch_installed 就没了；插件下一次轮询
         （2~3 秒一次）会重装监听，而重装第一步就是把面板弹出来——正好
-        盖在作品页上，把点击位置挤歪。这里先把它装好再关掉，后面整个
-        转发过程插件就不会再去重装。
+        盖在作品页上，把点击位置挤歪。这里先把它装好并等面板稳定（面板
+        本来就该开着），后面整个转发过程插件就不会再去重装。
         """
         target = (name or "").strip() or os.environ.get("BRIDGE_PEER", "")
         prev = getattr(self, "_force_dm", False)
@@ -565,7 +534,6 @@ class DouyinBridge:
             })
         # 记住这次抓取时的位置，like() 可以直接点，不用重新加载页面
         self._cards = {c["title"]: c for c in seen.values()}
-        self._cards_at = time.time()
 
         # 链接里读不到 id 的，才点标题 → 读 URL → Esc 补一次
         from_link = sum(1 for it in result if it.get("modal_id"))
@@ -808,10 +776,6 @@ class DouyinBridge:
         page = None
         try:
             page = self.ctx.new_page()
-            try:
-                self.page.bring_to_front()
-            except Exception:
-                pass
             page.goto(f"https://www.douyin.com/jingxuan?modal_id={modal_id}",
                       wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(6000)
@@ -850,98 +814,6 @@ class DouyinBridge:
                     page.close()
             except Exception:
                 pass
-            try:
-                self.page.bring_to_front()
-            except Exception:
-                pass
-    def probe_comment_icon(self) -> dict:
-        """只读探针：列出可能是评论按钮的元素及其坐标。查完删掉。"""
-        try:
-            return self.page.evaluate(r"""() => {
-                const seen = new Set();
-                const out = [];
-                const push = (el, why) => {
-                    if (!el || seen.has(el)) return;
-                    const r = el.getBoundingClientRect();
-                    if (r.width < 4 || r.height < 4) return;
-                    seen.add(el);
-                    out.push({
-                        why: why,
-                        tag: el.tagName,
-                        e2e: el.getAttribute('data-e2e') || '',
-                        cls: String(el.className || '').slice(0, 50),
-                        aria: el.getAttribute('aria-label') || '',
-                        text: (el.innerText || '').trim().slice(0, 16),
-                        cx: Math.round(r.x + r.width / 2),
-                        cy: Math.round(r.y + r.height / 2),
-                        w: Math.round(r.width),
-                        h: Math.round(r.height),
-                    });
-                };
-                document.querySelectorAll('[data-e2e*="comment" i]').forEach(e => push(e, 'e2e-comment'));
-                document.querySelectorAll('[aria-label*="评论"], [title*="评论"]').forEach(e => push(e, 'label'));
-                const nums = [];
-                document.querySelectorAll('div,span').forEach(el => {
-                    if (el.children.length) return;
-                    const t = (el.innerText || '').trim();
-                    if (!/^\d+(\.\d+)?万?$/.test(t)) return;
-                    const r = el.getBoundingClientRect();
-                    if (r.width < 5 || r.x < innerWidth * 0.75) return;
-                    nums.push({text: t, cx: Math.round(r.x + r.width / 2), cy: Math.round(r.y + r.height / 2)});
-                });
-                nums.sort((a, b) => a.cy - b.cy);
-                return {
-                    url: String(location.href).slice(0, 130),
-                    viewport: {w: innerWidth, h: innerHeight},
-                    candidates: out.slice(0, 40),
-                    rightNumbers: nums.slice(0, 8),
-                };
-            }""") or {}
-        except Exception as e:
-            return {"error": "%s: %s" % (type(e).__name__, e)}
-
-    CLICK_JS = r"""() => {
-        if (window.__click_watch) return true;
-        window.__click_watch = true;
-        window.__clicks = window.__clicks || [];
-        const note = (e) => {
-            try {
-                const el = document.elementFromPoint(e.clientX, e.clientY);
-                const arr = window.__clicks;
-                arr.push({
-                    t: Date.now(),
-                    x: e.clientX, y: e.clientY,
-                    tag: el ? el.tagName : '',
-                    cls: el ? String(el.className || '').slice(0, 50) : '',
-                    e2e: el ? (el.getAttribute('data-e2e') || '') : '',
-                    text: el ? (el.innerText || '').trim().slice(0, 20) : '',
-                    url: String(location.href).slice(0, 90),
-                });
-                if (arr.length > 500) arr.splice(0, arr.length - 500);
-            } catch (err) {}
-        };
-        document.addEventListener('mousedown', note, true);
-        document.addEventListener('click', note, true);
-        return true;
-    }"""
-
-    def _install_click_recorder(self) -> None:
-        """幂等：页面跳转后重新装上点击记录器（只记录，不拦不点）。"""
-        try:
-            self.page.evaluate(self.CLICK_JS)
-        except Exception:
-            pass
-
-    def probe_clicks(self, clear: bool = True) -> dict:
-        """只读探针：返回页面里记录到的点击。用完删掉。"""
-        try:
-            items = self.page.evaluate(
-                "() => { const a = window.__clicks || []; if (%s) window.__clicks = []; return a; }"
-                % ("true" if clear else "false")
-            ) or []
-            return {"count": len(items), "items": items[-60:]}
-        except Exception as e:
-            return {"error": "%s: %s" % (type(e).__name__, e)}
 
     def video_id_for_title(self, title: str) -> str:
         """按标题查这次刷流缓存里的视频 ID（只查内存，不动页面）。
@@ -968,152 +840,6 @@ class DouyinBridge:
                 return str((v or {}).get("modal_id") or "")
         return ""
 
-    def probe_dm_items(self, name: str = "") -> dict:
-        """只读探测：列出私信面板每条消息的类名、位置，以及两种左右判定结果。"""
-        try:
-            if not self.open_message_panel():
-                return {"error": "面板打不开"}
-            if name and not self.dm_open(name):
-                return {"error": "会话打不开"}
-            self.page.wait_for_timeout(1200)
-            return self.page.evaluate(r"""() => {
-                const panel = document.querySelector('[data-e2e="im-dialog"]');
-                if (!panel) return {error: 'no panel'};
-                const pr = panel.getBoundingClientRect();
-                const pcx = pr.x + pr.width / 2;
-                const all = Array.from(panel.querySelectorAll('[class*="MessageItem"]'));
-                const tops = all.filter(el => {
-                    let p = el.parentElement;
-                    while (p && p !== panel) {
-                        if ((String(p.className || '')).includes('MessageItem')) return false;
-                        p = p.parentElement;
-                    }
-                    return true;
-                });
-                const rows = tops.map(el => {
-                    const cls = String(el.className || '');
-                    const r = el.getBoundingClientRect();
-                    const cx = r.x + r.width / 2;
-                    let ancMe = false;
-                    let p = el.parentElement;
-                    for (let i = 0; i < 4 && p && p !== panel; i++, p = p.parentElement) {
-                        if (/isFromMe/i.test(String(p.className || ''))) { ancMe = true; break; }
-                    }
-                    const selfMe = /isFromMe/i.test(cls);
-                    let innerMe = false;
-                    const inner = el.querySelector('div');
-                    if (inner) {
-                        const r2 = inner.getBoundingClientRect();
-                        if (r2.width > 5) innerMe = (r2.x + r2.width / 2) > pcx;
-                    }
-                    return {
-                        cls: cls.slice(0, 60),
-                        w: Math.round(r.width),
-                        x: Math.round(r.x),
-                        cx: Math.round(cx),
-                        text: (el.innerText || '').replace(/\n/g, ' ').slice(0, 26),
-                        selfMe: selfMe,
-                        ancMe: ancMe,
-                        innerMe: innerMe,
-                        outerMe: r.width > 5 ? (cx > pcx) : null,
-                    };
-                }).filter(x => x.w > 20);
-                return {panelCenter: Math.round(pcx), total: tops.length, rows: rows.slice(-22)};
-            }""") or {}
-        except Exception as e:
-            return {"error": "%s: %s" % (type(e).__name__, e)}
-
-    @_busy_guard
-    def probe_comment_raw(self, mid: str = "", modal: bool = False,
-                          rounds: int = 3, nav: bool = True) -> dict:
-        """只读探测：评论区每条评论的原始结构，用于确认点赞数在两种布局里的位置。"""
-        out = {"mode": "modal" if modal else "detail", "url": "", "items": []}
-        try:
-            if not nav:
-                # nav=0：只看当前页面，不动它（用户已经手动展开展开好了）
-                out["url"] = self.page.url or ""
-                rounds = 0
-            elif modal:
-                self._open_by_modal_id(mid)
-            else:
-                self.page.goto("https://www.douyin.com/video/%s" % mid,
-                               wait_until="domcontentloaded", timeout=60000)
-                self.page.wait_for_timeout(3500)
-            out["url"] = self.page.url or ""
-            # 浮页的评论区默认是收起的：先点一下右侧评论图标，否则一条都读不到
-            if modal:
-                try:
-                    n0 = self.page.evaluate(
-                        "() => document.querySelectorAll("
-                        "'[data-e2e=\"comment-item\"], [class*=\"comment-item\"]').length")
-                except Exception:
-                    n0 = 0
-                if not n0:
-                    try:
-                        self._settle_before_click(None, buffer_ms=1000)
-                        self.page.mouse.click(901, 596)
-                        self._log("probe_comment_raw: 点了浮页评论图标 (901,596)")
-                        self.page.wait_for_timeout(2500)
-                    except Exception as e:
-                        self._log("probe_comment_raw: 点评论图标失败 %s" % e)
-            for _ in range(max(1, rounds)):
-                try:
-                    self._scroll_comments_once()
-                except Exception:
-                    pass
-                self.page.wait_for_timeout(1200)
-            data = self.page.evaluate(r"""() => {
-                const items = [...document.querySelectorAll('[data-e2e="comment-item"], [class*="comment-item"]')];
-                const TIME = /(周|月|天|小时|分钟|刚刚)/;
-                const NUM = /^\d[\d,\.]*\s*(万|w|W)?$/;
-                const rows = [];
-                for (const it of items) {
-                    const r = it.getBoundingClientRect();
-                    if (r.width < 100) continue;
-                    const leaves = [...it.querySelectorAll('*')].filter(e => !e.children.length);
-                    let timeEl = null;
-                    for (const el of leaves) {
-                        const t = (el.innerText || '').trim();
-                        if (!t || t.length > 40) continue;
-                        if (TIME.test(t) && t.includes('·')) { timeEl = el; break; }
-                    }
-                    const nums = [];
-                    for (const el of leaves) {
-                        const t = (el.innerText || '').trim();
-                        if (!NUM.test(t)) continue;
-                        const rr = el.getBoundingClientRect();
-                        nums.push({
-                            text: t,
-                            cls: String(el.className || '').slice(0, 50),
-                            x: Math.round(rr.x), y: Math.round(rr.y),
-                        });
-                    }
-                    const tr = timeEl ? timeEl.getBoundingClientRect() : null;
-                    let plus = null;
-                    if (tr) {
-                        for (const n of nums) {
-                            const d = Math.abs(n.y - (tr.y + tr.height / 2));
-                            if (plus === null || d < plus.d) plus = {d: Math.round(d), text: n.text, cls: n.cls, x: n.x, y: n.y};
-                        }
-                    }
-                    rows.push({
-                        cls: String(it.className || '').slice(0, 50),
-                        lines: (it.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 8),
-                        time: timeEl ? {text: (timeEl.innerText || '').trim(),
-                                        cls: String(timeEl.className || '').slice(0, 50),
-                                        y: Math.round(tr.y)} : null,
-                        nums: nums.slice(0, 6),
-                        nearestNum: plus,
-                    });
-                    if (rows.length >= 8) break;
-                }
-                return rows;
-            }""") or []
-            out["items"] = data
-        except Exception as e:
-            out["error"] = "%s: %s" % (type(e).__name__, e)
-        return out
-
     def _comment_panel_open(self) -> bool:
         """浮页上评论区是否已经展开。"""
         try:
@@ -1128,27 +854,13 @@ class DouyinBridge:
         except Exception:
             return False
 
-    def _find_comment_icon_xy(self):
-        """动态定位浮页右侧的评论图标，返回 (x, y)；找不到返回 None。"""
-        try:
-            return self.page.evaluate(r"""() => {
-                const out = [];
-                document.querySelectorAll('[data-e2e="feed-comment-icon"]').forEach(el => {
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 10 && r.height > 10 && r.x > innerWidth * 0.6) {
-                        out.push({x: Math.round(r.x + r.width / 2),
-                                  y: Math.round(r.y + r.height / 2),
-                                  area: r.width * r.height});
-                    }
-                });
-                if (!out.length) return null;
-                out.sort((a, b) => b.area - a.area);
-                return {x: out[0].x, y: out[0].y};
-            }""")
-        except Exception:
-            return None
-
     @_busy_guard
+    def _open_note_comments(self) -> None:
+        """图文独立页默认停在相关推荐，先点开评论页签。"""
+        if "/note/" in (self.page.url or ""):
+            self.page.get_by_text(re.compile(r"^评论\(\d+\)$")).click()
+            self.page.wait_for_timeout(1000)
+
     def comments_for(self, modal_id: str, top_n: int = 6) -> list:
         """在作品页往下滚就能看到评论，不需要展开、也不用开新标签。
 
@@ -1177,6 +889,7 @@ class DouyinBridge:
                 self.page.wait_for_timeout(2500)
             except Exception as e:
                 self._log("comments: 点浮页评论图标失败 %s" % e)
+        self._open_note_comments()
         items = self._scroll_comment_items(top_n, rounds=8)
 
         if not items:
@@ -1427,27 +1140,6 @@ class DouyinBridge:
                 break
         return result
 
-    def _open_comments(self) -> bool:
-        """点右侧第二个图标打开评论面板。"""
-        nums = self.page.evaluate(r"""() => {
-            const out = [];
-            document.querySelectorAll('div,span').forEach(el => {
-                if (el.children.length) return;
-                const t = (el.innerText || '').trim();
-                if (!/^\d+(\.\d+)?万?$/.test(t)) return;
-                const r = el.getBoundingClientRect();
-                if (r.width < 5 || r.x < window.innerWidth * 0.9 || r.y < 300) return;
-                out.push({v: t, x: r.x + r.width / 2, y: r.y});
-            });
-            out.sort((a, b) => a.y - b.y);
-            return out.slice(0, 4);
-        }""")
-        if len(nums) < 2:
-            return False
-        self.page.mouse.click(nums[1]["x"], nums[1]["y"] - 28)
-        self.page.wait_for_timeout(4000)
-        return True
-
     def _settle_before_click(self, loc=None, buffer_ms: int = 1000) -> bool:
         """点之前等页面停下来。
 
@@ -1692,7 +1384,7 @@ class DouyinBridge:
             self._log("back_to_feed: 当前 url=%s" % url[:70])
             return {"ok": True, "url": url[:120]}
         except Exception as e:
-            self._log("back_to_feed 失败:", e)
+            self._log("back_to_feed 失败: %s" % e)
             return {"ok": False, "error": str(e)}
 
     def share_comment(self, modal_id: str, target: str, author: str = "", text: str = "") -> dict:
@@ -1706,7 +1398,7 @@ class DouyinBridge:
             raise RuntimeError("没有作品 id，不猜，跳过")
         try:
             self._open_video_page(mid)      # 直开 + 网址校验 + 播放器就绪等待
-            self._settle_dm(target)         # 同样先把私信面板装好再关掉
+            self._settle_dm(target)         # 同样先把私信面板装好（保持开着）
 
             pos = self._find_comment_share_button(author, text)
             if not pos:
@@ -1732,22 +1424,45 @@ class DouyinBridge:
             except Exception:
                 pass
 
-    def _open_by_modal_id(self, mid: str) -> None:
-        """按视频 id 直开弹窗；jingxuan 打不开时退回 /video/{id}。"""
-        self.page.goto(f"https://www.douyin.com/jingxuan?modal_id={mid}",
-                       wait_until="domcontentloaded", timeout=60000)
+    @_busy_guard
+    def post_comment(self, modal_id: str, text: str) -> dict:
+        """普通评论：复用当前作品页或按编号打开，输入后点发布，不在这里关页；发布后等输入框清空才确认成功，并非看到评论上墙。"""
+        mid = str(modal_id or "").strip()
+        text = str(text or "").strip()
+        if not mid or not text:
+            return {"ok": False, "error": "缺少作品编号或评论内容"}
+        self._open_video_page(mid)
+        self._open_note_comments()
+        rule = self.page.locator('[class*="comment-input"]:visible').first
+        rule.scroll_into_view_if_needed()
+        box = rule.bounding_box()
+        self.page.mouse.click(box["x"] + box["width"] * 0.4, box["y"] + box["height"] / 2)
+        editor = rule.locator('[contenteditable="true"]').first
+        editor.wait_for(state="visible")
+        editor.click()
+        self.page.keyboard.type(text)
+        # 点发布前确认框里确实有内容，后面清空才是“有内容 → 空”
         try:
-            self.page.reload(wait_until="domcontentloaded", timeout=60000)
+            before_text = (editor.inner_text(timeout=2000) or "").strip()
         except Exception:
-            pass
-        self.page.wait_for_timeout(4000)
-        if mid not in (self.page.url or ""):
+            before_text = ""
+        if not before_text:
+            return {"ok": False, "error": "发布前没能确认评论输入框里有内容，未点击发布"}
+        rule.locator(".wchsYBpK").last.click()
+        # 有界轮询等待输入框清空：约每 0.25 秒读一次，最多约 5 秒
+        cleared = False
+        for _ in range(20):
+            self.page.wait_for_timeout(250)
             try:
-                self.page.goto(f"https://www.douyin.com/video/{mid}",
-                               wait_until="domcontentloaded", timeout=60000)
-                self.page.wait_for_timeout(3500)
+                if not (editor.inner_text(timeout=200) or "").strip():
+                    cleared = True
+                    break
             except Exception:
-                pass
+                # 重渲染时短暂读不到属正常，继续等到超时；读不到清空不算成功
+                continue
+        if not cleared:
+            return {"ok": False, "error": "发布后评论输入框没有清空，无法确认评论已发出"}
+        return {"ok": True}
 
     def _close_extra_pages(self) -> None:
         """把主页面之外多出来的标签全关掉（比如点出来一直挂着的作者主页）。"""
@@ -1764,10 +1479,6 @@ class DouyinBridge:
                 closed += 1
             except Exception:
                 pass
-        try:
-            self.page.bring_to_front()
-        except Exception:
-            pass
         if closed:
             self._log("pages: 关掉 %d 个多余标签" % closed)
 
@@ -1778,21 +1489,6 @@ class DouyinBridge:
         except Exception:
             urls = []
         self._log("pages[%s]: %d 个 %s" % (tag, len(urls), urls))
-
-    def _wait_author(self, author: str, tries: int = 8) -> bool:
-        """等页面出现作者名，最多等 tries 秒，比较时忽略空白。"""
-        target = "".join((author or "").split())
-        if not target:
-            return True
-        for _ in range(max(1, tries)):
-            try:
-                body = self.page.evaluate("() => document.body.innerText.slice(0, 8000)")
-            except Exception:
-                body = ""
-            if target in "".join((body or "").split()):
-                return True
-            self.page.wait_for_timeout(1000)
-        return False
 
     @_busy_guard
     def _digg_liked(self) -> bool:
@@ -1833,23 +1529,13 @@ class DouyinBridge:
         except Exception:
             pass
 
-        self._settle_dm(target)   # 先把私信面板装好再关掉，避免转发中途弹出来
+        self._settle_dm(target)   # 先把私信面板装好（保持开着），避免转发中途弹出来
 
         self._log("share: 弹窗已打开 url=%s%s" % (
             (self.page.url or "")[:90], "" if mid else "（走的是按标题找卡片）"))
 
         # 校验：不是这条就别转
         _author = (target_card.get("author") or "").strip() if target_card else ""
-        if _author and not self._wait_author(_author):
-            on_target = bool(mid) and (mid in (self.page.url or ""))
-            if not on_target:
-                try:
-                    self.page.keyboard.press("Escape")
-                    self.page.wait_for_timeout(800)
-                except Exception:
-                    pass
-                raise RuntimeError("打开的弹窗作者不是 " + _author + "，已中止（避免转错）")
-            print("[share] 作者名没等到，但已经按 modal_id 直开 %s，继续" % mid)
 
         # 记录弹窗实际内容，用于回报
         info = self.page.evaluate(r"""() => {
@@ -1889,7 +1575,7 @@ class DouyinBridge:
                 liked = True
                 self._log("share: 按 z 点赞")
             except Exception as e:
-                self._log("share: 点赞失败", e)
+                self._log("share: 点赞失败: %s" % e)
 
         # 2. 打开分享面板：data-e2e 定位 + 唯一匹配，不用固定坐标
         if not self._open_share_panel():
@@ -1979,7 +1665,7 @@ class DouyinBridge:
 
     # ---------- 私信 ----------
 
-    def open_message_panel(self, timeout: int = 20000) -> bool:
+    def open_message_panel(self) -> bool:
         """点右上角消息图标打开浮层；已在则直接返回。"""
         if self._is_busy() and not getattr(self, "_force_dm", False):
             log("忙（刷视频/转发中），先不开私信面板")
@@ -2142,23 +1828,6 @@ class DouyinBridge:
     def dm_list(self) -> list[dict]:
         return [{"name": c["name"], "preview": c["preview"]} for c in self._conversations()]
 
-    def _conversation_title(self) -> str:
-        """读私信面板当前打开的会话标题（聊天视图顶部）。"""
-        try:
-            return self.page.evaluate(r"""() => {
-                const panel = document.querySelector('[data-e2e="im-dialog"]');
-                if (!panel) return "";
-                const cands = panel.querySelectorAll(
-                    '[class*="TitleBar"], [class*="titleBar"], [class*="ChatTitle"], [class*="conversationTitle"]');
-                for (const el of cands) {
-                    const first = (el.innerText || "").trim().split("\n")[0].trim();
-                    if (first) return first;
-                }
-                return "";
-            }""") or ""
-        except Exception:
-            return ""
-
     def dm_open(self, name: str) -> bool:
         """打开某个会话。必须用真实鼠标点击——JS click 会把面板关掉。
 
@@ -2210,21 +1879,15 @@ class DouyinBridge:
         if (window.__dy_watch_installed) return true;
         window.__dy_watch_installed = true;
         window.__dy_events = [];
-        // 本地补丁(dmseen_20261203)：已见集合存 localStorage——跟 profile 走，浏览器
-        // 整个重启也在。原来存 sessionStorage 是标签页级的，桥一重启就清零，预热
-        // 只盖住当时看得见的几条，稍晚渲染的历史会被当新消息重投（切换内置桥时复现）。
-        try {
-            const _saved = localStorage.getItem('__dy_seen_v1') || sessionStorage.getItem('__dy_seen_v1');
-            if (_saved) window.__dy_seen = JSON.parse(_saved) || [];
-        } catch (e) {}
-        if (!Array.isArray(window.__dy_seen)) window.__dy_seen = [];
-        window.__dy_seen_dirty = false;
-        window.__dy_seen_saved_at = 0;
         window.__dy_trace = [];
-        // 引用块按 DOM 元素去重：同一个节点只报一次，
-        // 但同一视频被再次引用是新节点 → 照样上报（不能走 7 天的已读集合）
-        window.__dy_qseen = window.__dy_qseen || new WeakSet();
-        const isCmd = (t) => /^\/|^(切工作|切日常|当前模式|工作模式|日常模式|合并上下文|取消合并|上下文状态)$/.test(t);
+        // 本地补丁(msgid_20261228)：所有顶层消息统一按外层消息容器的 data-message-server-id
+        // 持久去重。已见编号存 localStorage——跟 profile 走，浏览器整个重启也在。
+        // 旧消息重画、换网页元素或内容变了都还是同一个编号；新消息一定有新编号。
+        window.__dy_seen_msgids = window.__dy_seen_msgids || new Set();
+        try {
+            const _savedIds = JSON.parse(localStorage.getItem('__dy_seen_msgids_v1') || '[]');
+            if (Array.isArray(_savedIds)) _savedIds.forEach(x => window.__dy_seen_msgids.add(String(x)));
+        } catch (e) {}
         const grab = () => {
             const panel = document.querySelector('[data-e2e="im-dialog"]');
             if (!panel) return;
@@ -2302,21 +1965,30 @@ class DouyinBridge:
                     }
                 }
                 if (!txt && !imgs.length) continue;
-                // 封面的签名参数（x-expires/x-signature）每次都会变，只用路径做键，
-                // 才认得出一条卡片是不是之前上报过的同一张。
+                // 封面的签名参数（x-expires/x-signature）每次都会变，只用路径；
+                // 它只留给引用卡片的 qimg 兜底，不再参与普通消息去重。
                 let imgId = '';
                 if (imgs[0]) {
                     const u = String(imgs[0]);
                     const qi = u.indexOf('?');
                     imgId = qi >= 0 ? u.slice(0, qi) : u;
                 }
-                const key = txt + '|' + imgId;
                 const now = Date.now();
+                // 本地补丁(msgid_20261228)：所有顶层消息（含自己发的、引用卡片、普通文字/图片/卡片）
+                // 统一按外层消息容器的 data-message-server-id 去重：没编号就忽略；编号见过就跳过，
+                // 不刷新、不改记录；新编号先登记再上报。不再按文字/首图内容键去重，也不再设 TTL。
+                // 她自己的消息同样登记编号（isMine 仍放进事件，由适配器决定是否忽略），避免反复上报。
+                let messageId = '';
+                try {
+                    const holder = el.closest('[data-message-server-id]');
+                    messageId = holder ? String(holder.getAttribute('data-message-server-id') || '').trim() : '';
+                } catch (e) {}
+                if (!messageId || window.__dy_seen_msgids.has(messageId)) continue;
+                window.__dy_seen_msgids.add(messageId);
+                try {
+                    localStorage.setItem('__dy_seen_msgids_v1', JSON.stringify(Array.from(window.__dy_seen_msgids).slice(-2000)));
+                } catch (e) {}
                 if (isQuoteRef) {
-                    // 引用块单独处理：按元素去重，绕过已读集合，
-                    // 这样"同一条视频再引用一次"也能被当成新事件上报。
-                    if (window.__dy_qseen.has(el)) continue;
-                    window.__dy_qseen.add(el);
                     const hashes = Array.from(el.querySelectorAll('img')).map(im => {
                         const s = String(im.currentSrc || im.src || '');
                         const m = s.match(/([0-9a-f]{16,})/i);
@@ -2325,35 +1997,12 @@ class DouyinBridge:
                     window.__dy_events.push({
                         text: txt, isMine: false, images: imgs.slice(0, 3),
                         video_url: '', ts: now, kind: 'quote_video',
-                        qimg: hashes.length ? hashes.join(',') : imgId,
+                        qimg: hashes.length ? hashes.join(',') : imgId, message_id: messageId,
                     });
                     continue;
                 }
-                // 同一个 DOM 节点同样的内容，只上报一次（防每 0.7 秒重复）
-                if (el.__dyKey === key) continue;
-                el.__dyKey = key;
-                // 卡片（带图）记 7 天，纯文本记 6 小时——免得把重复的短句吞掉
-                const ttl = imgs.length ? 604800000 : 21600000;
-                window.__dy_seen = window.__dy_seen.filter(x => now - x.ts < (x.ttl || 21600000));
-                const hit = window.__dy_seen.find(x => x.k === key);
-                if (hit) {
-                    hit.ts = now;
-                    hit.ttl = ttl;
-                }
-                if (hit && !isCmd(txt)) continue;   // 命令不受限制
-                if (!hit) window.__dy_seen.push({k: key, ts: now, ttl: ttl});
-                if (window.__dy_seen.length > 500) window.__dy_seen.splice(0, window.__dy_seen.length - 500);
-                window.__dy_seen_dirty = true;
-                // 每 2 秒最多写一次，避免每轮都序列化
-                if (now - (window.__dy_seen_saved_at || 0) > 2000) {
-                    try {
-                        localStorage.setItem('__dy_seen_v1', JSON.stringify(window.__dy_seen));
-                        window.__dy_seen_saved_at = now;
-                        window.__dy_seen_dirty = false;
-                    } catch (e) {}
-                }
                 if (window.__dy_trace.length < 50) window.__dy_trace.push(txt.slice(0, 30));
-                window.__dy_events.push({text: txt, isMine: isMine, images: imgs.slice(0, 3), video_url: vidUrl, ts: now});
+                window.__dy_events.push({text: txt, isMine: isMine, images: imgs.slice(0, 3), video_url: vidUrl, ts: now, message_id: messageId});
             }
         };
         grab();
@@ -2398,12 +2047,12 @@ class DouyinBridge:
             hist = getattr(self, "_event_log", [])
             state = self.page.evaluate(r"""() => ({
                 installed: !!window.__dy_watch_installed,
-                seen: (window.__dy_seen || []).length,
+                seen: (window.__dy_seen_msgids instanceof Set) ? window.__dy_seen_msgids.size : 0,
                 pending: (window.__dy_events || []).length,
                 panelOpen: !!(document.querySelector('[data-e2e="im-dialog"]')
                               && document.querySelector('[data-e2e="im-dialog"]').getClientRects().length),
-                lastSeen: (window.__dy_seen || []).slice(-3),
-                seenPersisted: (function(){ try { return !!(localStorage.getItem('__dy_seen_v1') || sessionStorage.getItem('__dy_seen_v1')); } catch(e) { return false; } })(),
+                lastSeen: Array.from(window.__dy_seen_msgids || []).slice(-3),
+                seenPersisted: (function(){ try { return !!localStorage.getItem('__dy_seen_msgids_v1'); } catch(e) { return false; } })(),
             })""")
             state["recent_events"] = hist[-6:]
             return state
@@ -2473,7 +2122,6 @@ class DouyinBridge:
         """取走页面内监听到的新消息（取完即清空）。"""
         if self._is_busy():
             return []
-        self._install_click_recorder()
         try:
             if not self.page.evaluate("() => !!window.__dy_watch_installed"):
                 if not self.dm_watch_install(name):
@@ -2528,11 +2176,24 @@ class DouyinBridge:
         except Exception:
             pass
     def send_image(self, target: str, source: str) -> bool:
-        """发图片。source 支持本地路径、http(s) 链接、base64:// 数据。"""
+        """发图片。source 支持本地路径、file:// 本机地址、http(s) 链接、base64:// 数据。"""
         import base64
         import tempfile
         import urllib.request as _req
 
+        source = str(source or "").strip()
+        if source.lower().startswith("file://"):
+            # 本地补丁(imgpath_20261219)：兜底把 file:///C:/... 地址解码成裸本机路径。
+            try:
+                from urllib.parse import unquote as _unq, urlparse as _up
+                from urllib.request import url2pathname as _u2p
+                _u = _up(source)
+                _p = _u2p(_unq(_u.path))
+                if _u.netloc and _u.netloc.lower() not in ("", "localhost"):
+                    _p = "\\\\" + _u.netloc + _p
+                source = _p
+            except Exception:
+                pass
         path = source
         try:
             if source.startswith("base64://"):
@@ -3122,19 +2783,33 @@ class DouyinBridge:
         return msgs[-limit:]
 
     def dm_send(self, text: str) -> bool:
+        t_diag_start = time.monotonic()
         self._close_popups()
         if not self.open_message_panel():
+            try:
+                self._dm_send_diag("panel_fail", text, elapsed_ms=(time.monotonic() - t_diag_start) * 1000.0)
+            except Exception as e:
+                log("dm_send诊断: stage=panel_fail err=%r" % (e,))
             return False
         editor = self.page.locator('div[contenteditable="true"].messageEditorinputArea').first
         if not editor.count():
             log("找不到输入框")
+            try:
+                self._dm_send_diag("editor_missing", text, elapsed_ms=(time.monotonic() - t_diag_start) * 1000.0)
+            except Exception as e:
+                log("dm_send诊断: stage=editor_missing err=%r" % (e,))
             return False
         editor.click()
         self.page.wait_for_timeout(400)
         self.page.keyboard.insert_text(text)
         self.page.wait_for_timeout(600)
 
-        # 优先回车；失败再找发送按钮
+        try:
+            self._dm_send_diag("before_enter", text, elapsed_ms=(time.monotonic() - t_diag_start) * 1000.0)
+        except Exception as e:
+            log("dm_send诊断: stage=before_enter err=%r" % (e,))
+        # 按回车发送；等 1.2 秒后检查这一次的结果，不再找按钮兜底
+        t_diag_enter = time.monotonic()
         self.page.keyboard.press("Enter")
         self.page.wait_for_timeout(1200)
         sent = self.page.evaluate(r"""(text) => {
@@ -3142,16 +2817,94 @@ class DouyinBridge:
             if (!box) return false;
             return (box.innerText || '').includes(text.slice(0, 12));
         }""", text)
+        try:
+            t_diag_check = time.monotonic()
+            self._dm_send_diag("after_check", text, sent=sent, elapsed_ms=(t_diag_check - t_diag_enter) * 1000.0, total_ms=(t_diag_check - t_diag_start) * 1000.0)
+        except Exception as e:
+            log("dm_send诊断: stage=after_check err=%r" % (e,))
         if not sent:
             try:
-                btn = self.page.locator('button:has-text("发送"), div:has-text("发送")').last
-                if btn.count():
-                    btn.click(timeout=3000)
-                    self.page.wait_for_timeout(1000)
-                    sent = True
+                self.page.wait_for_timeout(1000)
+                t_diag_late = time.monotonic()
+                self._dm_send_diag("late_check", text, sent=sent, elapsed_ms=(t_diag_late - t_diag_enter) * 1000.0, total_ms=(t_diag_late - t_diag_start) * 1000.0)
             except Exception as e:
-                log("点发送按钮失败:", e)
+                log("dm_send诊断: stage=late_check err=%r" % (e,))
         return bool(sent)
+
+    def _dm_send_diag(self, stage: str, text: str = "", sent=None, elapsed_ms=None, total_ms=None) -> None:
+        """dm_send 的只读现场诊断：只记状态/标志/长度/受控短预览，不记原文，不改判断、返回值或发送动作。"""
+        def _err(exc):
+            return ("%s: %s" % (type(exc).__name__, exc)).replace("\r", " ").replace("\n", " ")[:80]
+        try:
+            head = "dm_send诊断: stage=%s" % (stage,)
+            try:
+                head += " busy=%s" % (self._is_busy(),)
+            except Exception as e:
+                head += " busy=unknown err=%s" % (_err(e),)
+            if elapsed_ms is not None:
+                head += " elapsed_ms=%d" % (int(round(elapsed_ms)),)
+            if total_ms is not None:
+                head += " total_ms=%d" % (int(round(total_ms)),)
+            if sent is not None:
+                head += " sent=%s result=%s" % (sent, "HIT" if sent else "MISS")
+            try:
+                obs = self.page.evaluate(r"""(arg) => {
+                    const txt = arg && arg.text ? String(arg.text) : '';
+                    const p12 = txt.slice(0, 12);
+                    const box = document.querySelector('[data-e2e="im-dialog"]');
+                    const ed = document.querySelector('div[contenteditable="true"].messageEditorinputArea');
+                    const bt = box ? (box.innerText || '') : '';
+                    const et = ed ? (ed.innerText || '') : '';
+                    const out = {
+                        box_exists: !!box,
+                        box_visible: !!box && box.getClientRects().length > 0,
+                        editor_exists: !!ed,
+                        editor_visible: !!ed && ed.getClientRects().length > 0,
+                        editor_len: et.length,
+                        panel_len: bt.length,
+                        prefix_at_editor_start: !!ed && et.trim().startsWith(p12),
+                        prefix_len: p12.length,
+                        prefix_hit_box: !!box && bt.includes(p12),
+                        prefix_hit_editor: !!ed && et.includes(p12),
+                        warm: typeof window.__dy_warm !== 'undefined' ? String(!!window.__dy_warm) : 'unknown'
+                    };
+                    let u = '';
+                    let view = 'other';
+                    try {
+                        const full = String(location.href || '');
+                        u = full.split('#')[0].split('?')[0];
+                        if (full.includes('/video/') || full.includes('modal_id')) view = 'share_or_video_overlay';
+                        else if (out.box_exists && out.box_visible) view = 'dm_panel_visible';
+                    } catch (e) { u = ''; view = 'other'; }
+                    out.url_clean = u;
+                    out.view = view;
+                    return out;
+                }""", {"text": text})
+                url_clean = str(obs.get("url_clean") or "")
+                m = re.search(r"/video/([^/?#]+)", url_clean)
+                box_txt = "exists:%s,visible:%s" % (bool(obs.get("box_exists")), bool(obs.get("box_visible")))
+                ed_txt = "exists:%s,visible:%s,text_len:%d" % (bool(obs.get("editor_exists")), bool(obs.get("editor_visible")), int(obs.get("editor_len") or 0))
+                log(" ".join([
+                    head,
+                    "view=%s" % (obs.get("view") or "unknown",),
+                    "url=%s" % (url_clean[:90] or "-",),
+                    "mid=%s" % (m.group(1) if m else "-",),
+                    "box=%s" % (box_txt,),
+                    "editor=%s" % (ed_txt,),
+                    "panel_len=%d" % (int(obs.get("panel_len") or 0),),
+                    "prefix_at_editor_start=%s" % (bool(obs.get("prefix_at_editor_start")),),
+                    "prefix_len=%d" % (int(obs.get("prefix_len") or 0),),
+                    "prefix_hit_box=%s" % (bool(obs.get("prefix_hit_box")),),
+                    "prefix_hit_editor=%s" % (bool(obs.get("prefix_hit_editor")),),
+                    "warm=%s" % (obs.get("warm") or "unknown",),
+                ]))
+            except Exception as e:
+                log(head + " warm=unknown err=" + _err(e))
+        except Exception as e:
+            try:
+                log("dm_send诊断: stage=%s err=%r" % (stage, e))
+            except Exception:
+                pass
 
 
 # ---------------- CLI ----------------
@@ -3202,4 +2955,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-

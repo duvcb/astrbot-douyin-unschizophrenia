@@ -640,6 +640,8 @@ class DouyinCleanup:
                 getattr(conv, "cid", "") or getattr(conv, "conversation_id", "") or ""
             )
             raw = getattr(conv, "history", "")
+            # 本地补丁(expectedrev_20261223)：记下这份历史读入时的修订凭证，写回必须仍是它。
+            revision = getattr(conv, "revision", None)
             history = _parse_history(raw)
             if not history:
                 continue
@@ -679,10 +681,29 @@ class DouyinCleanup:
             )
             if dry_run or not cid:
                 continue
+            if revision is None:
+                logger.warning(
+                    "[douyin-cleanup] %s 没有历史版本凭证，放弃写回，避免覆盖清理期间的新消息",
+                    umo,
+                )
+                continue
             try:
-                await cm.update_conversation(umo, cid, history=new_history)
+                await cm.update_conversation(
+                    umo, cid, history=new_history, expected_revision=revision
+                )
             except Exception as e:  # noqa: BLE001
-                logger.warning("[douyin-cleanup] 写回 %s 失败：%s", umo, e)
+                if type(e).__name__ == "ConversationConflictError":
+                    logger.warning(
+                        "[douyin-cleanup] %s 清理期间历史有更新，已放弃写回旧副本，下次再清理",
+                        umo,
+                    )
+                elif isinstance(e, TypeError) and "expected_revision" in str(e):
+                    logger.warning(
+                        "[douyin-cleanup] %s 当前核心不支持带版本核对，已拒绝写回旧副本",
+                        umo,
+                    )
+                else:
+                    logger.warning("[douyin-cleanup] 写回 %s 失败：%s", umo, e)
 
         logger.info(
             "[douyin-cleanup] 完成：%d 个会话，压 %d 条抖音材料（其中概括 %d 条）、清 %d 条图片标记%s",
