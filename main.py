@@ -96,7 +96,7 @@ _VV_MT = {"mtime": 0.0}
 # 注册名、StarTools 数据目录、配置文件都跟着它走；打包版目录是
 # astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
 PLUGIN_NAME = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 DEFAULTS = {
     "comment_share_enabled": True,
@@ -1734,7 +1734,11 @@ class DouyinControl(Star):
         try:
             if str(event.get_platform_name() or "") == "douyin":
                 return
-            path = self._incoming_video_path(event)
+            # 本地补丁(extvideo_thread_20261229)：找视频/下载/落盘都是同步阻塞活，
+            # 放后台线程跑，别卡住事件循环（市场审核 v1.3.1 指出）。
+            import anyio
+
+            path = await anyio.to_thread.run_sync(self._incoming_video_path, event)
         except Exception as e:
             logger.warning("[douyin] 外部视频检测失败：%s", e)
             return
