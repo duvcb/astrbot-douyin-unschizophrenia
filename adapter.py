@@ -1011,7 +1011,7 @@ class DouyinPlatform(Platform):
             text = text + (
                 "\n（回他时随手一句就行，可以敷衍，不用夸也不用总结；"
                 "挑一个点说，别把视频和评论都讲一遍，可以学学评论区的说话方式。\n"
-                "如果看见有趣的玩梗方式，用angel_remember记一笔）"
+                "如果看见有趣的玩梗方式，用记忆插件记一笔）"
             )
         except Exception as e:
             logger.info("[douyin-platform] 看视频失败：%s", e)

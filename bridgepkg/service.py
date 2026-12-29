@@ -12,6 +12,9 @@
 接口与原版一致（GET /health /reload /back_feed /feed /video_file /resolve_link
 /post_detail /video_id /comments_by_id /dm/*，POST /dm/send /dm/send_image
 /like /comments /share_comment /share）。
+本地补丁(login_own_window_20261229)：新增 POST /login/start —— 让后台桥自己的
+浏览器窗口显示抖音登录页（不再另开 login.py）；/health 顺带把扫码结果写入
+status.json（scanned / timeout）。
 """
 
 from __future__ import annotations
@@ -57,6 +60,44 @@ def log(*a):
         pass
 
 
+def _write_login_status(ok: bool, reason: str, started_epoch: float, bridge=None) -> None:
+    """把扫码结果写成与 login.py 同格式的 status.json（临时文件 + os.replace）。
+
+    本地补丁(login_own_window_20261229)：登录窗口现在就是后台桥自己的窗口，
+    由 /health 发现已登录或超时后调用；任何异常只记日志不抛，不能拖垮健康检查。
+    """
+    tmp = None
+    try:
+        try:
+            cookies = len(bridge.ctx.cookies()) if bridge is not None else -1
+        except Exception:
+            cookies = -1
+        result = {
+            "ok": bool(ok),
+            "time": datetime.fromtimestamp(started_epoch).isoformat(),
+            "reason": reason,
+            "cookies": cookies,
+        }
+        tmp = os.path.join(
+            BASE, "status.json.%s.%s.tmp" % (os.getpid(), time.time_ns())
+        )
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(BASE, "status.json"))
+        tmp = None
+        log("[login] 登录记录:", json.dumps(result, ensure_ascii=False))
+    except Exception as e:
+        log("写登录记录失败:", type(e).__name__, e)
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def clean_profile_locks():
     """清理上次异常退出留下的 Chromium 锁文件。"""
     for name in ("SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"):
@@ -71,6 +112,8 @@ def clean_profile_locks():
 
 class State:
     bridge = None
+    login_started_at = None
+    login_wait = 600
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -121,7 +164,18 @@ class Handler(BaseHTTPRequestHandler):
                 State.bridge.ensure_alive()
             if path == "/health":
                 b = State.bridge
-                return self._json({"ok": True, "logged_in": b.logged_in() if b else False})
+                logged = b.logged_in() if b else False
+                # 本地补丁(login_own_window_20261229)：扫码用的是桥自己的窗口，
+                # 这里只顺带记账，不在 /health 里等待、也不新开线程碰 Playwright。
+                started = State.login_started_at
+                if started is not None:
+                    if logged:
+                        _write_login_status(True, "scanned", started, b)
+                        State.login_started_at = None
+                    elif time.time() - started > State.login_wait:
+                        _write_login_status(False, "timeout", started, b)
+                        State.login_started_at = None
+                return self._json({"ok": True, "logged_in": logged})
 
             if path == "/reload":
                 return self._json({"ok": True, "url": State.bridge.reload_home()})
@@ -238,6 +292,32 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             payload = self._body()
+            if path == "/login/start":
+                # 本地补丁(login_own_window_20261229)：让桥在自己的窗口里打开
+                # 登录页，由桥自己轮询/读取 cookie；不再另开 login.py 抢锁。
+                b = State.bridge
+                if b is None:
+                    return self._json(
+                        {"ok": False, "reason": "bridge_not_ready", "error": "桥还没起来"}
+                    )
+                if getattr(b, "_is_busy", None) and b._is_busy():
+                    return self._json(
+                        {"ok": False, "reason": "busy", "error": "桥正忙"}
+                    )
+                if not b.ensure_alive():
+                    return self._json(
+                        {
+                            "ok": False,
+                            "reason": "browser_dead",
+                            "error": "桥的浏览器没能重新打开，无法显示扫码窗口",
+                        }
+                    )
+                wait = int(payload.get("wait") or 600)
+                res = b.begin_login(wait=wait)
+                if res.get("ok") and not res.get("already"):
+                    State.login_started_at = time.time()
+                    State.login_wait = max(30, wait)
+                return self._json(res)
             if path == "/reload":
                 return self._json({"ok": True, "url": State.bridge.reload_home()})
             if path == "/dm/send":

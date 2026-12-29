@@ -950,38 +950,6 @@ class DouyinControl(Star):
         logger.info("%s成功：退出码 0，已写标记 %s", label, marker)
         return True
 
-    async def _bridge_login_start(self) -> str:
-        """拉起扫码登录窗口（不阻塞）；登录态落在 _bridge_workdir/profile。"""
-        import anyio
-        import subprocess
-
-        pkg = os.path.join(_HERE, "bridgepkg")
-        base = self._bridge_workdir()
-        os.makedirs(os.path.join(base, "logs"), exist_ok=True)
-        logf = open(os.path.join(base, "logs", "login_spawn.log"), "ab")
-
-        def _spawn():
-            flags = 0
-            if sys.platform == "win32":
-                flags = 0x00000008 | 0x00000200
-            # 本地补丁(taskbarhide_20261203)：登录窗口是 Chromium 的，python 用无窗口版
-            py = sys.executable
-            pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
-            if os.path.isfile(pyw):
-                py = pyw
-            subprocess.Popen(
-                [py, os.path.join(pkg, "login.py"), "--wait", "600"],
-                cwd=pkg,
-                env=self._bridge_env(),
-                stdout=logf,
-                stderr=logf,
-                creationflags=flags,
-                close_fds=True,
-            )
-
-        await anyio.to_thread.run_sync(_spawn)
-        return base
-
     async def _bridge_get(self, path: str, timeout: int = 180) -> dict:
         import anyio
         import urllib.request
@@ -1405,20 +1373,60 @@ class DouyinControl(Star):
     @filter.permission_type(PermissionType.ADMIN)
     @filter.command("抖音扫码登录")
     async def cmd_bridge_login(self, event: AstrMessageEvent):
-        """桥没有登录态时，拉起扫码窗口（10 分钟内有效）。"""
+        """桥没有登录态时，让后台桥自己的窗口显示抖音登录页（10 分钟内有效）。"""
+        # 本地补丁(login_own_window_20261229)：不再 spawn login.py。以前另开
+        # Chromium 会和后台桥抢同一份 profile 的锁；现在只让桥在自己的窗口里
+        # 打开登录页，cookie 由桥自己实时读取，/health 顺带写 status.json。
         try:
             h = await self._bridge_get("/health", timeout=5)
         except Exception:
+            h = None
+            yield event.plain_result(
+                "桥还没起来（可能还在首次下载浏览器），等一会儿再发「抖音扫码登录」。"
+            )
+            return
+        if not isinstance(h, dict):
             h = {}
         if h.get("logged_in"):
             yield event.plain_result("桥已有登录态，不用重新扫码。")
             return
-        base = await self._bridge_login_start()
-        yield event.plain_result(
-            "登录窗口已打开（普通位置，不在屏幕外）。\n"
+        if not h.get("ok"):
+            yield event.plain_result("桥还没准备好，等一会儿再发「抖音扫码登录」。")
+            return
+        try:
+            res = await self._bridge_post("/login/start", {"wait": 600}, timeout=90)
+        except Exception as e:
+            yield event.plain_result(f"拉起扫码窗口失败：{e}")
+            return
+        if not isinstance(res, dict):
+            res = {}
+        if res.get("already"):
+            yield event.plain_result("桥已有登录态，不用重新扫码。")
+            return
+        if not res.get("ok"):
+            reason = res.get("reason") or ""
+            if reason == "headless":
+                yield event.plain_result(
+                    "当前桥设置成不显示窗口，扫码窗口打不开；请先关掉无窗口模式并重启后再试。"
+                )
+            elif reason == "busy":
+                yield event.plain_result("桥正忙，等几秒再发「抖音扫码登录」。")
+            elif reason in ("bridge_not_ready", "browser_dead"):
+                yield event.plain_result("桥还没准备好，等一会儿再发「抖音扫码登录」。")
+            else:
+                yield event.plain_result(
+                    f"扫码窗口没打开：{res.get('error') or res.get('reason') or '未知原因'}"
+                )
+            return
+        base = self._bridge_workdir()
+        msg = (
+            "登录窗口已打开（用的是后台桥自己的窗口，不会再另开一个浏览器）。\n"
             "请在 10 分钟内用手机抖音扫码确认；完成后发「抖音状态」看登录结果。\n"
             f"登录态目录：{base}{os.sep}profile"
         )
+        if res.get("warning"):
+            msg += "\n页面打开有点慢；如果窗口里没看到二维码，在窗口里点一下登录或刷新。"
+        yield event.plain_result(msg)
 
     # ---------------- 共享上下文（QQ 打标 + 合并对话） ----------------
 
@@ -2301,7 +2309,7 @@ class DouyinControl(Star):
         lines.append(" 不想转 → 直接调 no_reply。")
         lines.append(" 只有转发的那次才补话，不转发就别开口。")
         lines.append(" 想在评论区发评论→调 douyin_comment。")
-        lines.append(" 如果看见有趣的玩梗方式，用angel_remember记一笔）")
+        lines.append(" 如果看见有趣的玩梗方式，用记忆插件记一笔）")
         note = "\n".join(lines)
         # 本地补丁(lastminute_20261223)：定时自主刷在真正交给 bot 前再查最近60秒。
         # 有真实 QQ 发言就放弃本轮：不注入、不等她决定、不记账；手动刷不受影响。

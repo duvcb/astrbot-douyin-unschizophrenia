@@ -153,6 +153,119 @@ class DouyinBridge:
             log("截图失败:", e)
         return path
 
+    # ---------- 扫码登录（复用桥自己的窗口） ----------
+
+    def _show_window(self) -> None:
+        """把桥自己的 Chromium 窗口从屏幕外/最小化恢复并移到屏幕内。
+
+        本地补丁(login_own_window_20261229)：只操作桥现有的窗口，不新开浏览器/
+        profile。每一步失败只记日志不抛，保证即使 CDP 不可用也至少试过
+        bring_to_front。
+        """
+        try:
+            self.page.bring_to_front()
+        except Exception as e:
+            log("显示窗口: bring_to_front 失败:", e)
+        cdp = None
+        try:
+            cdp = self.ctx.new_cdp_session(self.page)
+            win = cdp.send("Browser.getWindowForTarget")
+            cdp.send(
+                "Browser.setWindowBounds",
+                {
+                    "windowId": win["windowId"],
+                    "bounds": {
+                        "left": 120,
+                        "top": 80,
+                        "width": 1280,
+                        "height": 900,
+                        "windowState": "normal",
+                    },
+                },
+            )
+            # 只读回查一下，写进 steps.log 方便排查窗口到底恢复没有
+            try:
+                bounds = cdp.send(
+                    "Browser.getWindowBounds", {"windowId": win["windowId"]}
+                ).get("bounds", {})
+                self._log(
+                    "login: 窗口已恢复 id=%s state=%s left=%s top=%s size=%sx%s"
+                    % (
+                        win["windowId"],
+                        bounds.get("windowState"),
+                        bounds.get("left"),
+                        bounds.get("top"),
+                        bounds.get("width"),
+                        bounds.get("height"),
+                    )
+                )
+            except Exception as e:
+                log("显示窗口: 回查窗口位置失败:", e)
+        except Exception as e:
+            log("显示窗口: CDP 恢复窗口失败:", e)
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.detach()
+                except Exception as e:
+                    log("显示窗口: detach CDP 失败:", e)
+
+    @_busy_guard
+    def begin_login(self, wait: int = 600) -> dict:
+        """让后台桥自己的窗口显示抖音登录页（不新开浏览器）。
+
+        本地补丁(login_own_window_20261229)：以前这里另起 login.py 抢同一份
+        profile 的锁；现在直接复用桥的窗口和 ctx。立即返回、不阻塞等扫码；
+        登录态由桥自己的 self.ctx.cookies() 实时读取，service.py 的 /health
+        负责把结果记到 status.json。wait 仅记日志/兼容接口。
+        """
+        self._log("login: begin_login 开始 wait=%s" % (wait,))
+        if self.logged_in():
+            self._log("login: 已有登录态，不导航")
+            return {"ok": True, "already": True, "reason": "already_logged_in"}
+        if self.headless:
+            self._log("login: 无窗口模式，拒绝显示登录窗口")
+            return {
+                "ok": False,
+                "reason": "headless",
+                "error": "桥当前是无窗口模式，无法显示扫码窗口",
+            }
+        page = self.page
+        if page is None or page.is_closed():
+            self._log("login: 桥的页面不在了，尝试重开")
+            try:
+                alive = bool(self.ensure_alive())
+            except Exception as e:
+                alive = False
+                log("重新打开浏览器出错:", e)
+            page = self.page
+            if not alive or page is None or page.is_closed():
+                self._log("login: 浏览器不可用，放弃显示登录窗口")
+                return {
+                    "ok": False,
+                    "reason": "browser_dead",
+                    "error": "桥的浏览器没能重新打开，无法显示扫码窗口",
+                }
+        self._show_window()
+        try:
+            page.goto(
+                "https://www.douyin.com/",
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+        except Exception as e:
+            log("打开登录页出错:", e)
+            self._log("login: 打开登录页出错 err=%s" % (str(e)[:120],))
+            return {
+                "ok": True,
+                "already": False,
+                "warning": "打开登录页出错，窗口已显示，可在窗口里刷新/点登录",
+                "error": str(e)[:200],
+            }
+        url = (page.url or "")[:120]
+        self._log("login: 已打开登录页 url=%s" % (url,))
+        return {"ok": True, "already": False, "url": url}
+
     # ---------- 推荐流 ----------
 
     CARD_JS = r"""() => {
