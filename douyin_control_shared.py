@@ -7,6 +7,10 @@ main.py 与 adapter.py 是两个独立加载的模块（adapter 由 main 用 imp
 
 from __future__ import annotations
 
+import asyncio
+import builtins
+import weakref
+
 
 # 平台名（本地补丁(a29_20261229)）：QQ 侧平台名只写一份，shared_context 与 main 都引用这里。
 QQ_PLATFORM = "aiocqhttp"
@@ -71,3 +75,81 @@ def clean_title(title, limit: int = 60) -> str:
     ]
     pick = body[0] if body else (lines[0] if lines else "")
     return pick.strip()[:limit]
+
+
+class NoticeGate:
+    """进程内异步读写门：旧看视频/自主刷可并行，评论通知只在无人使用时独占。
+
+    这不是把旧视频互相串行：多个旧任务会同时计入 active_work；
+    只有通知处理真正开始后，新来的旧任务才等待这一轮通知结束。
+    """
+
+    def __init__(self) -> None:
+        self.active_work = 0
+        self.waiting_work = 0
+        self.notice_active = False
+        self._cond = asyncio.Condition()
+
+    async def enter_work(self) -> None:
+        """进入旧任务；通知独占时等待，取消会撤回 waiting_work 计数。"""
+        async with self._cond:
+            while self.notice_active:
+                self.waiting_work += 1
+                try:
+                    await self._cond.wait()
+                finally:
+                    self.waiting_work -= 1
+            self.active_work += 1
+
+    async def leave_work(self) -> None:
+        """一项旧任务结束：归还它的使用计数并唤醒等待者。"""
+        async with self._cond:
+            if self.active_work > 0:
+                self.active_work -= 1
+            self._cond.notify_all()
+
+    async def try_enter_notice(self) -> bool:
+        """非阻塞尝试通知独占；有旧任务在用时立刻返回 False。"""
+        async with self._cond:
+            if self.notice_active or self.active_work != 0:
+                return False
+            self.notice_active = True
+            return True
+
+    async def leave_notice(self) -> None:
+        """释放通知独占，并唤醒等这一轮结束的旧任务。"""
+        async with self._cond:
+            if not self.notice_active:
+                return
+            self.notice_active = False
+            self._cond.notify_all()
+
+    def snapshot(self) -> dict:
+        """返回只读计数快照，供诊断与测试。"""
+        return {
+            "active_work": self.active_work,
+            "waiting_work": self.waiting_work,
+            "notice_active": self.notice_active,
+        }
+
+
+_NOTICE_GATE_REGISTRY_ATTR = "_astrbot_douyin_notice_gate_registry"
+
+
+def get_notice_gate() -> NoticeGate:
+    """按当前运行的事件循环取进程内共享的 NoticeGate。
+
+    main 与 adapter 各自加载本文件，模块全局并不共享；把注册表挂到 builtins，
+    两份副本便按同一个 loop 拿到同一个对象。弱键注册表让不同的 asyncio.run
+    自动隔离，不会把上一次循环的任务状态带进下一次。
+    """
+    loop = asyncio.get_running_loop()
+    registry = getattr(builtins, _NOTICE_GATE_REGISTRY_ATTR, None)
+    if registry is None:
+        registry = weakref.WeakKeyDictionary()
+        setattr(builtins, _NOTICE_GATE_REGISTRY_ATTR, registry)
+    gate = registry.get(loop)
+    if gate is None:
+        gate = NoticeGate()
+        registry[loop] = gate
+    return gate

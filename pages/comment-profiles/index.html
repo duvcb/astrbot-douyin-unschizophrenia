@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>抖音信息管理</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <h1>抖音信息管理</h1>
+        <p class="subtitle">用户画像 · 视频备注 · 发言记录</p>
+      </div>
+      <button id="refresh-btn" class="btn" type="button">刷新</button>
+    </header>
+
+    <div class="tabs" role="tablist" aria-label="抖音信息分类">
+      <button id="tab-profiles" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="profiles-view">用户画像</button>
+      <button id="tab-notes" class="tab" type="button" role="tab" aria-selected="false" aria-controls="notes-view">视频备注</button>
+      <button id="tab-history" class="tab" type="button" role="tab" aria-selected="false" aria-controls="history-view">发言记录</button>
+    </div>
+
+    <div id="notice" class="notice" role="alert" hidden></div>
+
+    <section id="profiles-view" class="tab-panel" role="tabpanel" aria-labelledby="tab-profiles">
+      <main id="grid-view">
+        <p id="summary-line" class="summary-line"></p>
+        <div id="empty" class="empty" hidden></div>
+        <section id="cards" class="cards" aria-label="路人列表"></section>
+      </main>
+
+      <main id="detail-view" hidden>
+        <button id="back-btn" class="back-btn" type="button">← 返回全部</button>
+        <section class="detail-head">
+          <span id="detail-avatar" class="avatar avatar-lg" aria-hidden="true"></span>
+          <div class="detail-who">
+            <h2 id="detail-nickname"></h2>
+            <p id="detail-uid" class="uid"></p>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="profile-title">
+          <div class="panel-head">
+            <h2 id="profile-title">画像</h2>
+            <span id="profile-meta" class="muted"></span>
+          </div>
+          <div id="profile-text" class="profile-text"></div>
+        </section>
+
+        <section class="rounds" aria-labelledby="rounds-title">
+          <div class="rounds-head">
+            <h2 id="rounds-title">最近互动</h2>
+            <span class="muted">只保留最近 10 轮，更早的已删除</span>
+          </div>
+          <div class="round-cols">
+            <section class="round-col" aria-labelledby="summarized-title">
+              <h3 id="summarized-title"><span class="dot dot-done"></span>已总结<span id="summarized-count" class="count"></span></h3>
+              <div id="summarized-list"></div>
+            </section>
+            <section class="round-col" aria-labelledby="unsummarized-title">
+              <h3 id="unsummarized-title"><span class="dot dot-pending"></span>未总结<span id="unsummarized-count" class="count"></span></h3>
+              <div id="unsummarized-list"></div>
+            </section>
+          </div>
+        </section>
+      </main>
+    </section>
+
+    <section id="notes-view" class="tab-panel notes-panel" role="tabpanel" aria-labelledby="tab-notes" hidden>
+      <div class="notes-heading">
+        <h2 id="notes-title">视频备注</h2>
+        <p class="notes-hint">用于回评论，避免重复看</p>
+      </div>
+
+      <section id="note-form-panel" class="note-form-panel" aria-labelledby="note-form-title">
+        <h3 id="note-form-title" class="section-title">添加 / 修改备注</h3>
+
+        <div class="form-field">
+          <label class="form-label" for="note-ref-input">作品链接或编号</label>
+          <input id="note-ref-input" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴抖音作品链接或作品编号" aria-describedby="note-resolve-status">
+        </div>
+        <p id="note-resolve-status" class="resolve-status is-hint" role="status" aria-live="polite">支持完整抖音链接、整段分享文案、v.douyin.com 短链接或纯数字作品编号</p>
+
+        <div class="form-field">
+          <label class="form-label" for="note-text-input">备注</label>
+          <textarea id="note-text-input" class="note-textarea" rows="6" placeholder="先粘贴作品链接或编号" aria-describedby="note-count note-form-msg" disabled></textarea>
+        </div>
+
+        <div class="form-actions">
+          <span id="note-count" class="note-count">0 / 500 字</span>
+          <button id="note-save-btn" class="btn btn-primary" type="button" disabled>确定保存</button>
+        </div>
+        <p id="note-form-msg" class="note-form-msg" role="status" aria-live="polite" hidden></p>
+      </section>
+
+      <section class="notes-list-section" aria-labelledby="notes-list-title">
+        <div class="notes-list-head">
+          <h3 id="notes-list-title" class="section-title">已有备注</h3>
+          <span class="notes-total">共 <span id="note-count-total">0</span> 条</span>
+        </div>
+        <div id="notes-empty" class="empty notes-empty" hidden></div>
+        <div id="notes-list" class="notes-list"></div>
+      </section>
+    </section>
+
+    <section id="history-view" class="tab-panel history-panel" role="tabpanel" aria-labelledby="tab-history" hidden>
+      <div class="history-heading">
+        <h2 id="history-title">发言记录</h2>
+        <p class="history-hint">只保留最近 200 条，最新的在最上面</p>
+      </div>
+
+      <section class="history-section" aria-labelledby="history-list-title">
+        <div class="history-list-head">
+          <h3 id="history-list-title" class="section-title">全部记录</h3>
+          <span class="history-total">共 <span id="history-count-total">0</span> 条</span>
+        </div>
+        <div id="history-empty" class="empty history-empty" hidden></div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+    </section>
+  </div>
+  <!-- 显式引入页面桥接，保证它先于 app.js 执行；服务端会把地址换成带令牌的真实地址 -->
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

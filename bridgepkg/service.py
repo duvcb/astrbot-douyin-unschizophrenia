@@ -31,6 +31,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+# 本地补丁(bridge_proto_20270102)：桥接口协议版本。
+# 2 = /health 报告 api_version，且带整轮任务占用牌接口（POST /task/acquire、/task/release）。
+BRIDGE_API_VERSION = 2
+BRIDGE_SERVICE_ID = "douyin-bridge"
+
 # 工作目录：profile/日志/status 都在这；显式传入优先，缺省落到包旁边的 bridge_workdir
 BASE = os.environ.get("BRIDGE_WORKDIR") or os.path.join(
     os.path.dirname(HERE), "bridge_workdir"
@@ -175,7 +180,12 @@ class Handler(BaseHTTPRequestHandler):
                     elif time.time() - started > State.login_wait:
                         _write_login_status(False, "timeout", started, b)
                         State.login_started_at = None
-                return self._json({"ok": True, "logged_in": logged})
+                return self._json({
+                    "ok": True,
+                    "logged_in": logged,
+                    "api_version": BRIDGE_API_VERSION,
+                    "service": BRIDGE_SERVICE_ID,
+                })
 
             if path == "/reload":
                 return self._json({"ok": True, "url": State.bridge.reload_home()})
@@ -205,6 +215,40 @@ class Handler(BaseHTTPRequestHandler):
                 sel = q.get("sel", [""])[0]
                 return self._json(State.bridge.page_dump(sel))
 
+            if path == "/dom_probe":
+                sel = q.get("sel", ['[class*="comment-input"]'])[0]
+                return self._json(State.bridge.dom_probe(sel))
+
+            if path == "/ui_probe":
+                action = q.get("action", ["snapshot"])[0]
+                return self._json(State.bridge.ui_probe(action))
+
+            if path == "/notice_probe":
+                return self._json(State.bridge.notice_probe())
+
+            if path == "/notice_open_test":
+                return self._json(State.bridge.notice_open_test())
+
+            if path == "/self_uid_probe":
+                return self._json(State.bridge.self_uid_probe())
+
+            if path == "/at_probe":
+                mid = q.get("modal_id", ["7698682598307220187"])[0]
+                return self._json(State.bridge.at_probe(mid, q.get("q", ["克"])[0]))
+
+            if path == "/notice_list":
+                return self._json(State.bridge.notice_list())
+
+            if path == "/floor":
+                return self._json(State.bridge.read_floor())
+
+            if path == "/busy":
+                _lease = getattr(State.bridge, "_task_lease", None) or {}
+                return self._json({"busy": bool(State.bridge._is_busy()), "owner": _lease.get("owner", "")})
+
+            if path == "/close_detail":
+                return self._json(State.bridge.close_detail())
+
             if path == "/video_id":
                 title = q.get("title", [""])[0]
                 return self._json({"modal_id": State.bridge.video_id_for_title(title)})
@@ -217,7 +261,9 @@ class Handler(BaseHTTPRequestHandler):
             # 刷视频/转发期间，只读私信接口一律不碰页面：
             # 它们会打开私信面板、甚至 goto_home，把正在进行的转发打断。
             if path.startswith("/dm/") and State.bridge is not None \
-                    and getattr(State.bridge, "_is_busy", None) and State.bridge._is_busy():
+                    and getattr(State.bridge, "_is_busy", None) and State.bridge._is_busy() \
+                    and not State.bridge._dm_allowed_while_lease():
+                # 本地补丁(tasklease_20270101)：仅 recv 自己持牌时放行 /dm/ 读接口。
                 return self._json({"ok": True, "busy": True, "items": []})
 
             if path == "/dm/classes":
@@ -397,6 +443,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(State.bridge.post_comment(
                     payload.get("modal_id") or "", payload.get("text") or ""
                 ))
+
+            if path == "/comment_reply":
+                # 本地补丁(mentionreply_20270102)：楼中楼回复可带真实@昵称，由 post_reply 在同一回复输入框内完成。
+                return self._json(State.bridge.post_reply(
+                    payload.get("modal_id") or "", payload.get("text") or "",
+                    mention_name=payload.get("mention_name") or "",
+                ))
+
+            # 本地补丁(replydiag_20261231)：楼中楼“回复”干跑诊断——只点“回复”读输入框，不打字、不发布。
+            if path == "/reply_diag_probe":
+                return self._json(State.bridge.reply_diag_probe(
+                    nid_str=payload.get("nid_str") or "",
+                    modal_id=payload.get("modal_id") or "",
+                ))
+
+            if path == "/reply_probe":
+                return self._json(State.bridge.reply_button_probe(
+                    modal_id=payload.get("modal_id") or "",
+                    nid_str=payload.get("nid_str") or "",
+                    draft=payload.get("draft") or "探针草稿",
+                    tag=payload.get("tag") or "probe",
+                ))
+
+            if path == "/notice_open":
+                return self._json(State.bridge.notice_open(payload.get("nid_str") or ""))
+
+            if path == "/comment_task/begin":
+                return self._json(State.bridge.begin_comment_task())
+
+            if path == "/comment_task/end":
+                return self._json(State.bridge.end_comment_task())
+
+            # 本地补丁(tasklease_20270101)：整轮占用牌接口。
+            if path == "/task/acquire":
+                return self._json(State.bridge.task_lease_acquire(
+                    payload.get("owner") or "", payload.get("token") or ""
+                ))
+
+            if path == "/task/release":
+                return self._json(State.bridge.task_lease_release(payload.get("token") or ""))
 
             if path == "/share":
                 target = payload.get("target") or ""

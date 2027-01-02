@@ -47,13 +47,13 @@
   "share_target_name": {
     "type": "string",
     "description": "② 转发｜转发对象的昵称",
-    "hint": "抖音分享面板里显示的名字（例如 Q）。填错了会提示找不到这个人。",
+    "hint": "抖音分享面板里显示的名字（例如 Q）。填错了会提示找不到这个人。同一昵称也用于评论区：路人评论需要主人处理时，回复以 @这个昵称（当前 Q）开头，程序会把它变成真实 @ 提及；留空则回复模型不会使用这个规则。主动发私信也只发给这个昵称对应的配置联系人。",
     "default": ""
   },
   "daily_max_shares": {
     "type": "int",
     "description": "② 转发｜每天最多转发几条",
-    "hint": "主动转发上限。0 表示不主动分享。",
+    "hint": "只限制主动转发（视频/评论分享），不影响看视频；0 或当天用满时，定时自主刷仍会照常抓取、观看并把材料交给模型决定，只是本轮不能主动转发。",
     "default": 10
   },
   "like_on_share": {
@@ -70,19 +70,21 @@
   "dm_reply_enabled": {
     "type": "bool",
     "description": "③ 私信｜她主动发私信（工具）",
-    "hint": "只管「她主动发私信」这条路径（douyin_dm_send 工具）：关闭后它会被拦住；别人发来的私信仍会正常回复。按人控制见下一项 dm_allow_list，同样只管主动发送。",
-    "default": true
+    "hint": "只管「她主动发私信」这条路径（douyin_dm_send 工具）：关闭后它会被拦住；别人发来的私信仍会正常回复。收件人固定取转发对象昵称和你的抖音号。本地补丁(dmhide_20261231)：已从面板隐藏，默认开启；真要关时把这个值改成 false 即可。",
+    "default": true,
+    "invisible": true
   },
   "dm_allow_list": {
     "type": "list",
-    "description": "③ 私信｜允许她主动发给谁",
-    "hint": "只管「她主动发私信」这条路径（douyin_dm_send 工具，含转发给某人）；收私信固定只收 share_target_name 那一个会话，不受这里控制。填抖音号。",
-    "default": []
+    "description": "③ 私信｜允许她主动发给谁（已停用）",
+    "hint": "本地补丁(dm_target_20270102)：已停用并从面板隐藏。主动发私信固定发给 share_target_name 和 douyin_user_id 配置的唯一联系人；旧值原样保留但不参与判断。",
+    "default": [],
+    "invisible": true
   },
   "douyin_user_id": {
     "type": "string",
     "description": "④ 平台｜你的抖音号",
-    "hint": "抖音私信里对方的 ID，用来区分会话（umo 里的会话 ID）。",
+    "hint": "抖音私信里对方的 ID，用来区分会话（umo 里的会话 ID）。也用于确认唯一收件人；主动发私信要求这一项和转发对象昵称都填写。",
     "default": ""
   },
   "douyin_bot_id": {
@@ -116,25 +118,67 @@
   "stt_model": {
     "type": "string",
     "description": "⑤ 看视频｜音频转写模型",
-    "hint": "格式：供应商ID/模型名，例如 openai/whisper-1。走 OpenAI 兼容的 /audio/transcriptions 接口，供应商要在 AstrBot 服务商配置里已填 key。留空 = 用本地 SenseVoice 转写（不再自动找 AstrBot 的 whisper 类服务商）；本地模型加载不可用才放弃转写，画面描述不受影响。",
+    "hint": "留空 = 默认自动用 AstrBot 已启用的云端语音转写服务商（只选云端接口，不会自动用本地）；找不到就不转写并提示，画面描述不受影响。也可填 供应商ID/模型名（例如 openai/whisper-1），走指定的 OpenAI 兼容 /audio/transcriptions 接口，供应商要在 AstrBot 里已配好 key。明确填 local 或 本地 才使用本地 SenseVoice，需要另装 funasr_onnx 和本地模型。",
     "default": ""
   },
   "vision_primary_model": {
     "type": "string",
     "description": "⑤ 看视频｜转述首要模型",
-    "hint": "格式：供应商ID/模型名，例如 opencode_go/deepseek-v4.1-flash。key 跟着供应商走，不在这里填。留空 = 不转述（describe 自动按 look 处理，画面照常）。",
-    "default": "opencode_go/deepseek-v4.1-flash"
+    "hint": "格式：供应商ID/模型名，例如 openai/gpt-4o-mini（以自己的供应商 ID 为准）。key 跟着供应商走，不在这里填。默认留空 = 跟随主对话当前使用的模型；主对话模型要能看图，不能看图会报错，不会另换模型。只有想单独指定看视频模型时才填写。",
+    "default": ""
   },
   "vision_fallback_model": {
     "type": "string",
     "description": "⑤ 看视频｜转述兜底模型",
-    "hint": "首要模型失败（限流/超时/出空）时用它再试一次。格式同上。留空 = 没有兜底，失败那段就没看成。",
-    "default": "opencode_go/glm-5.3-flash"
+    "hint": "格式同上。首要模型失败（限流/超时/返回空）时用它再试一次。默认留空 = 不另设兜底，不会另找模型。",
+    "default": ""
   },
   "shared_qq_umo": {
     "type": "string",
     "description": "⑥ 上下文｜抖音绑定的身份会话",
     "hint": "填一个 QQ 会话（格式 平台:FriendMessage:对方ID 或 平台:GroupMessage:对方ID；私聊填 FriendMessage、群聊填 GroupMessage，类型名要用英文），抖音消息会直接以这个身份进同一份对话（改完即生效，不用重启）。留空 = 抖音侧保持原生身份，两边各聊各的。",
+    "default": ""
+  },
+  "comment_reply_enabled": {
+    "type": "bool",
+    "description": "⑦ 评论区｜开启评论区回复",
+    "hint": "总开关。关闭后完全不监听互动消息通知，也不回评论。",
+    "default": true
+  },
+  "comment_poll_interval": {
+    "type": "int",
+    "description": "⑦ 评论区｜轮询间隔（秒）",
+    "hint": "多久看一次互动消息通知。最小 60 秒，默认 60 秒。",
+    "default": 60
+  },
+  "comment_daily_max": {
+    "type": "int",
+    "description": "⑦ 评论区｜每天最多回几条",
+    "hint": "只算成功发出去的回复。0 表示不限制。直属用户的回复不占名额，也不受这个上限拦。",
+    "default": 20
+  },
+  "comment_gate_provider_id": {
+    "type": "string",
+    "description": "⑦ 评论区｜判断要不要回的小模型",
+    "hint": "填供应商 ID（例如 openai/Qwen/Qwen2.5-7B-Instruct）。留空 = 用主会话当前模型。",
+    "default": ""
+  },
+  "comment_profile_provider_id": {
+    "type": "string",
+    "description": "⑦ 评论区｜用户画像生成模型",
+    "hint": "给评论区路人生成/更新画像用的模型，填供应商 ID（和判断小模型一样填法）。留空 = 沿用回复模型（主会话当前模型）。每条评论回复生成后在后台总结，不拖慢回复；画像在插件页面《抖音信息管理》的“用户画像”里看。",
+    "default": ""
+  },
+  "comment_bot_nickname": {
+    "type": "string",
+    "description": "⑦ 评论区｜bot 的抖音昵称",
+    "hint": "填 bot 自己的抖音显示昵称（不是抖音号）。判断小模型靠它认出“@你”和“你发的视频”；默认留空 = 用中性称呼，不会套用别人的昵称，建议填成自己账号的昵称。",
+    "default": ""
+  },
+  "comment_owner_sec_uid": {
+    "type": "string",
+    "description": "⑦ 评论区｜直属用户的抖音 sec_uid",
+    "hint": "填你自己（直属用户）抖音主页链接里 /user/ 后面那串以 MS4wLjAB 开头的编号。评论区里最下面那条评论的作者编号对上了：不调判断小模型、直接回，回复用直属用户的规则（隐私红线只禁联系方式、住址、真实姓名，不再用固定标记，也不会触发找主人的 @ 规则，也不占每天回复条数）。留空 = 不区分，全部按路人处理。",
     "default": ""
   }
 }

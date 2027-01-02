@@ -106,6 +106,12 @@ def _image_source(comp) -> str:
 
 _CFG_CACHE = None  # (mtime, dict)
 _VV_MT = {"mtime": 0.0}
+_RUNTIME_CONTEXT = None  # 本地补丁(visionfollow_20270102)：主插件注入，用于跟随主对话模型
+
+
+def set_runtime_context(context) -> None:
+    global _RUNTIME_CONTEXT
+    _RUNTIME_CONTEXT = context
 
 
 def _plugin_cfg() -> dict:
@@ -132,7 +138,12 @@ def _plugin_cfg() -> dict:
         return _CFG_CACHE[1] if _CFG_CACHE else {}
 
 
-def _watch_video(url: str, view: str = "describe") -> dict:
+def _watch_video(
+    url: str,
+    view: str = "describe",
+    follow_cfg: dict | None = None,
+    stt_follow: dict | None = None,
+) -> dict:
     """下载并看一条视频/图文，返回可读描述；失败返回空 dict。
 
     本地补丁(dmview_20261128)：多接一个 view，跟面板的 view_mode 走；
@@ -176,6 +187,8 @@ def _watch_video(url: str, view: str = "describe") -> dict:
             keep_sheets=_want,
             sheet_dir=_sheet_dir,
             describe=(_v != "look"),
+            follow_cfg=follow_cfg or {},
+            stt_follow=stt_follow or {},
         )
         return {
             "text": videovision.to_text(res),
@@ -484,10 +497,6 @@ class DouyinPlatform(Platform):
                         )
                         fresh = fresh[-5:]
                     events = fresh
-                if self._fail_count:
-                    logger.info("[douyin-platform] 桥已恢复（之前失败 %d 次）", self._fail_count)
-                    self._fail_count = 0
-
                 import time as _t
 
                 now_ts = _t.time()
@@ -500,6 +509,10 @@ class DouyinPlatform(Platform):
                     )
                     self._recent_emit = []
                     await asyncio.sleep(300)
+                if self._fail_count:
+                    logger.info("[douyin-platform] 桥已恢复（之前失败 %d 次）", self._fail_count)
+                    self._fail_count = 0
+
                 # 先看这一批里有没有视频/转发评论卡片：有就先关闸。卡片取 id 要 6 秒左右，
                 # 排在它前面的文字 4 秒到点就会先投出去（就是"话没并进视频"的那种情况）。
                 self._batch_pre_hold = False
@@ -515,7 +528,7 @@ class DouyinPlatform(Platform):
                             self._batch_pre_hold = True
                             self._holding = True
                             break
-                for ev in events:
+                for _ev_idx, ev in enumerate(events):
                     text = str(ev.get("text") or "").strip()
                     images = ev.get("images") or []
                     if not text and not images:
@@ -684,7 +697,6 @@ class DouyinPlatform(Platform):
                                             text, f"https://www.douyin.com/video/{mid}", []
                                         )
                                     )
-                                    continue
                             except Exception as e:
                                 logger.info("[douyin-platform] 链接解析失败：%s", e)
 
@@ -853,6 +865,17 @@ class DouyinPlatform(Platform):
     async def _emit_after_watch(
         self, text: str, video_url: str, images: list, note: str = ""
     ) -> None:
+        """收到视频后的自动观看计入旧任务；等通知本轮结束再开始，观看期间不让通知进入。"""
+        gate = _mod_s.get_notice_gate()
+        await gate.enter_work()
+        try:
+            await self._emit_after_watch_locked(text, video_url, images, note=note)
+        finally:
+            await gate.leave_work()
+
+    async def _emit_after_watch_locked(
+        self, text: str, video_url: str, images: list, note: str = ""
+    ) -> None:
         """看完视频再发事件（后台跑，不阻塞轮询）。"""
         try:
             author = text.replace("［视频］", "").replace("[视频]", "").strip()
@@ -860,11 +883,37 @@ class DouyinPlatform(Platform):
             text = "【收到转发】（他转来一条抖音）"
             pc = _plugin_cfg()
             view = _norm_view(pc.get("view_mode"))
+            # 本地补丁(visionfollow_20270102)：首选模型留空时跟随主对话；私信适配器
+            # 用主插件注入的同一上下文解析，把 provider 对象和主循环交给工作线程。
+            follow_cfg = {}
+            _umo = ""
+            # 本地补丁(vvimport_20270103)：读取主对话视觉模型/默认云端转写前先让
+            # 同目录 videovision 可导入；不能只等后面 _watch_video 才补 sys.path，
+            # 否则新进程首次私信自动观看时这两次读取都会 ModuleNotFoundError。
+            if _HERE not in sys.path:
+                sys.path.insert(0, _HERE)
+            try:
+                import videovision as _vv
+
+                _umo = _bound_session() or (
+                    "douyin:FriendMessage:%s" % str(self.user_id or "")
+                )
+                follow_cfg = await _vv.follow_main_cfg(_RUNTIME_CONTEXT, _umo)
+            except Exception as e:
+                logger.info("[douyin-platform] 解析主对话视觉模型失败：%s: %s", type(e).__name__, e)
+            # 本地补丁(sttcloud_20270102)：转写模型留空时，取 AstrBot 已启用的云端语音转写服务商。
+            stt_follow = {}
+            try:
+                import videovision as _vv_stt
+
+                stt_follow = await _vv_stt.follow_stt_cfg(_RUNTIME_CONTEXT, _umo)
+            except Exception as e:
+                logger.info("[douyin-platform] 解析默认云端音频转写失败：%s: %s", type(e).__name__, e)
             if view == "describe":
                 try:
                     import videovision as _vv
 
-                    if not _vv._describe_ready():
+                    if not _vv._describe_ready(follow_cfg):
                         view = "look"
                 except Exception:
                     pass
@@ -875,6 +924,8 @@ class DouyinPlatform(Platform):
                         _watch_video,
                         video_url,
                         view,
+                        follow_cfg,
+                        stt_follow,
                     ),
                     timeout=240,
                 )
@@ -1010,7 +1061,7 @@ class DouyinPlatform(Platform):
             # 本地补丁(comment_voice_20261226)：视频和图文都按点评后顺手说话，不要求总结或照搬评论区。
             text = text + (
                 "\n（回他时随手一句就行，可以敷衍，不用夸也不用总结；"
-                "挑一个点说，别把视频和评论都讲一遍，可以学学评论区的说话方式。\n"
+                "挑一个点说，别把视频和评论都讲一遍，可以学学评论区的说话方式，尽量随口一句话搞定。\n"
                 "如果看见有趣的玩梗方式，用记忆插件记一笔）"
             )
         except Exception as e:
@@ -1020,8 +1071,28 @@ class DouyinPlatform(Platform):
                 "别猜内容，也别跑代码，直接说没收到画面就行。）"
             )
         finally:
-            self._watching.discard(video_url)
-            self._holding = False
+            # 本地补丁(feedend_20270103)：所有进入自动观看收尾的私信路径统一回推荐流。
+            # 普通文字里的抖音链接只经桥 HTTP 解析，根本没开作品浮层，这样收尾也安全；
+            # 页面由桥按当前地址判断是否关闭作品页/浮层、是否回首页。先保持 _holding，
+            # 避免等待收尾时攒下的话被提前发出去。
+            try:
+                fed = await asyncio.to_thread(
+                    _http_get,
+                    self.base.rstrip("/") + "/back_feed",
+                    timeout=10,
+                )
+                if (fed or {}).get("ok"):
+                    logger.info(
+                        "[douyin-platform] 自动观看结束，已回推荐流：%s",
+                        str((fed or {}).get("url") or "")[:100],
+                    )
+                else:
+                    logger.info("[douyin-platform] 自动观看结束，没回到推荐流：%s", fed)
+            except Exception as e:
+                logger.info("[douyin-platform] 自动观看结束回推荐流失败：%s", e)
+            finally:
+                self._watching.discard(video_url)
+                self._holding = False
         try:
             held = self._take_pending_text()
         except Exception:

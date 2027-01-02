@@ -48,6 +48,10 @@ SHEET_COLS, SHEET_ROWS = 3, 3
 # 边下边写盘（分块读），不再整段读进内存。仅代码常量，不进面板配置。
 MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
 _DOWNLOAD_CHUNK = 1024 * 1024
+# 本地补丁(sttcloud_20270102)：音频转写默认自动用 AstrBot 已启用的云端接口；
+# 这里只列云端 API 适配器，自托管/本地部署不参与自动选择。本地只在面板明确写“本地”时使用。
+_AUTO_CLOUD_STT_TYPES = frozenset({"openai_whisper_api", "deepseek_stt_api", "mimo_stt_api"})
+_LOCAL_STT_VALUES = frozenset({"local", "本地"})
 
 
 def _ssl_ctx():
@@ -122,6 +126,99 @@ def _plugin_model_cfg(key: str) -> dict:
     }
 
 
+def _plugin_vision_raw(key: str):
+    """读取插件面板的模型原值；读盘失败返回 None，和用户主动留空区分开。"""
+    try:
+        path = os.path.join(DATA, "config", PLUGIN_CFG_NAME)
+        with open(path, encoding="utf-8-sig") as f:
+            conf = json.load(f)
+    except Exception as e:
+        _vision_debug("读插件配置失败（%s）: %s" % (key, e))
+        return None
+    return str(conf.get(key) or "").strip().replace("／", "/")
+
+
+async def follow_main_cfg(context, umo: str = "") -> dict:
+    """本地补丁(visionfollow_20270102)：把转述模型解析为主对话当前使用的模型。
+
+    只取 AstrBot 的选择结果，不复制 key，不另建客户端。实际请求由
+    _main_provider_text 回到主事件循环调用同一个 provider.text_chat。
+    """
+    if context is None:
+        _vision_debug("首要模型跟随主对话：拿不到插件上下文")
+        return {}
+    try:
+        provider = await context.get_using_provider_async(umo=umo)
+    except Exception as e:
+        _vision_debug("首要模型跟随主对话：取当前模型失败 %s" % type(e).__name__)
+        return {}
+    if provider is None:
+        _vision_debug("首要模型跟随主对话：当前没有可用的主对话模型")
+        return {}
+    try:
+        model = str(provider.get_model() or "")
+    except Exception:
+        model = ""
+    if not model:
+        try:
+            model = str((getattr(provider, "provider_config", {}) or {}).get("model") or "")
+        except Exception:
+            model = ""
+    _vision_debug("首要模型跟随主对话：%s" % (model or "（模型名未知）"))
+    return {
+        "provider": provider,
+        "loop": asyncio.get_running_loop(),
+        "model": model,
+    }
+
+
+def _stt_provider_meta(provider) -> tuple[str, str]:
+    """取语音转写服务商的 id/适配器类型，只用于诊断和筛选云端，不读取或保存它的 key。"""
+    try:
+        meta = provider.meta()
+        return str(getattr(meta, "id", "") or ""), str(getattr(meta, "type", "") or "")
+    except Exception:
+        return "", ""
+
+
+def _is_cloud_stt_provider(provider) -> bool:
+    return _stt_provider_meta(provider)[1] in _AUTO_CLOUD_STT_TYPES
+
+
+async def follow_stt_cfg(context, umo: str = "") -> dict:
+    """本地补丁(sttcloud_20270102)：面板留空时选 AstrBot 已启用的云端语音转写。
+
+    优先当前选中的云端服务商，否则取第一个已启用的云端 API；自托管/本地不计入。
+    只把服务商对象和原事件循环交回工作线程，实际请求由 _stt_provider_transcribe 回到原循环调用。
+    """
+    if context is None:
+        _vision_debug("默认云端音频转写：拿不到插件上下文")
+        return {}
+    providers = []
+    try:
+        providers = list(context.get_all_stt_providers() or [])
+    except Exception as e:
+        _vision_debug("默认云端音频转写：读取语音转写服务商失败 %s" % type(e).__name__)
+    current = None
+    try:
+        current = await context.get_using_stt_provider_async(umo=umo)
+    except Exception as e:
+        _vision_debug("默认云端音频转写：读取当前语音转写服务商失败 %s" % type(e).__name__)
+    ordered = ([current] if current is not None else []) + [p for p in providers if p is not current]
+    chosen = next((p for p in ordered if _is_cloud_stt_provider(p)), None)
+    if chosen is None:
+        _vision_debug("默认云端音频转写：AstrBot 没有已启用的云端语音转写服务商")
+        return {}
+    pid, typ = _stt_provider_meta(chosen)
+    _vision_debug("默认云端音频转写：使用 %s（%s）" % (pid or "未知", typ or "未知"))
+    return {
+        "provider": chosen,
+        "loop": asyncio.get_running_loop(),
+        "id": pid,
+        "type": typ,
+    }
+
+
 def _vision_debug(msg: str) -> None:
     """把取配置的过程记一行，出问题时能直接看是哪一步没拿到。"""
     try:
@@ -133,16 +230,24 @@ def _vision_debug(msg: str) -> None:
         pass
 
 
-def _vision_cfg() -> dict:
-    """转述模型配置：面板 ⑧「转述首要模型」是唯一来源。
+def _vision_cfg(follow_cfg: dict | None = None) -> dict:
+    """转述首要模型：面板填了就用指定模型，留空则跟随主对话当前模型。
 
-    本地补丁(visiongate_20261203)：留空 = 没有转述（describe 自动按 look 处理），
-    不再有写死的内置默认、不读 vision_config.json。
+    本地补丁(visionfollow_20270102)：默认从面板改为跟随主对话。显式填写仍
+    保持原行为；显式写了但解析不到时不会偷偷改用主对话。
     """
-    pm = _plugin_model_cfg("vision_primary_model")
-    if not pm:
-        _vision_debug("未配置转述首要模型（面板 ⑧），describe 将按 look 处理")
-        return {"model": "", "base": "", "key": "", "fps": 1}
+    raw = _plugin_vision_raw("vision_primary_model")
+    if raw:
+        pm = _plugin_model_cfg("vision_primary_model")
+        if not pm:
+            _vision_debug("指定的转述首要模型不可用，describe 将按 look 处理")
+            return {"model": "", "base": "", "key": "", "fps": 1}
+    else:
+        pm = dict(follow_cfg or {}) if isinstance(follow_cfg, dict) else {}
+        if not pm.get("provider"):
+            _vision_debug("首要模型留空且跟踪主对话未取得可用模型，describe 将按 look 处理")
+            return {"model": "", "base": "", "key": "", "fps": 1}
+        pm["follow_main"] = True
     fps = 1
     try:
         with open(LOCAL_VISION_CFG, encoding="utf-8-sig") as f:
@@ -150,10 +255,13 @@ def _vision_cfg() -> dict:
     except Exception:
         pass
     pm["fps"] = fps
-    _vision_debug(
-        "首要模型来自面板：%s @ %s（key长度 %d）"
-        % (pm["model"], pm["base"], len(pm["key"]))
-    )
+    if pm.get("provider") is not None:
+        _vision_debug("首要模型跟随主对话：%s" % pm.get("model"))
+    else:
+        _vision_debug(
+            "首要模型来自面板：%s @ %s（key长度 %d）"
+            % (pm["model"], pm["base"], len(pm["key"]))
+        )
     return pm
 
 def _fallback_cfg() -> dict:
@@ -174,10 +282,11 @@ def _fallback_cfg() -> dict:
     return {}
 
 
-def _describe_ready() -> bool:
-    """转述能力检查：配了首要转述模型（key 解析得到）才算有。"""
+def _describe_ready(follow_cfg: dict | None = None) -> bool:
+    """转述能力检查：显式配置可解析，或留空时已解析到主对话模型。"""
     try:
-        return bool(_vision_cfg().get("key"))
+        cfg = _vision_cfg(follow_cfg)
+        return bool(cfg.get("key") or cfg.get("provider"))
     except Exception:
         return False
 
@@ -625,14 +734,6 @@ def _sheets(frames: list, workdir: str, tag: str = "") -> list:
     return sheets or [(p, f"约 {ts} 秒处") for p, ts in frames]
 
 
-def _is_rate_limited(e: Exception) -> bool:
-    """429 属于确定性失败，重试只是白等。"""
-    if getattr(e, "code", None) == 429:
-        return True
-    s = str(e).lower()
-    return "429" in s or "too many requests" in s or "rate limit" in s
-
-
 def _image_mime(path: str) -> str:
     """本地补丁(post_20261128)：按文件头判断图片格式，别一律当 jpeg。"""
     try:
@@ -651,31 +752,56 @@ def _image_mime(path: str) -> str:
     return "image/jpeg"
 
 
+def _main_provider_text(cfg: dict, prompt: str, image_urls: list | None = None) -> str:
+    """在视频工作线程里，把请求交回主事件循环，用主对话同一个模型实例看图/写字。"""
+    provider = cfg.get("provider")
+    loop = cfg.get("loop")
+    if provider is None or loop is None or loop.is_closed():
+        raise RuntimeError("主对话模型不可用")
+
+    async def call():
+        return await provider.text_chat(prompt=prompt, image_urls=image_urls or None)
+
+    future = asyncio.run_coroutine_threadsafe(call(), loop)
+    try:
+        resp = future.result(timeout=180)
+    except Exception:
+        future.cancel()
+        raise
+    text = str(getattr(resp, "completion_text", "") or "").strip()
+    if not text:
+        raise RuntimeError("主对话模型返回空内容")
+    return text
+
+
 def _describe_frames(frames: list, prompt: str, cfg: dict) -> str:
     """把若干关键帧按顺序交给视觉模型，返回描述。"""
     if not frames:
         return ""
     content = []
+    image_urls = []
+    notes = []
     for i, (path, ts) in enumerate(frames):
         with open(path, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
-        content.append(
-            {
-                "type": "image_url",
-                # 本地补丁(post_20261128)：图文作品常是 webp
-                "image_url": {"url": f"data:{_image_mime(path)};base64,{b64}"},
-            }
-        )
+        data_url = f"data:{_image_mime(path)};base64,{b64}"
         if isinstance(ts, str):
-            content.append({"type": "text", "text": "（第%d张：%s）" % (i + 1, ts)})
+            note = "第%d张：%s" % (i + 1, ts)
         elif isinstance(ts, float):
-            content.append(
-                {"type": "text", "text": "（第%d张：%s 秒处）" % (i + 1, ts)}
-            )
+            note = "第%d张：%s 秒处" % (i + 1, ts)
         else:
-            content.append(
-                {"type": "text", "text": f"（第{i + 1}张，约 {ts} 秒处）"}
-            )
+            note = f"第{i + 1}张，约 {ts} 秒处"
+        if cfg.get("provider") is not None:
+            image_urls.append(data_url)
+            notes.append(note)
+        else:
+            content.append({"type": "image_url", "image_url": {"url": data_url}})
+            content.append({"type": "text", "text": "（%s）" % note})
+    if cfg.get("provider") is not None:
+        ask = prompt
+        if notes:
+            ask += "\n\n图片已按上面的顺序附在后面：" + "；".join(notes)
+        return _main_provider_text(cfg, ask, image_urls)
     content.append({"type": "text", "text": prompt})
 
     payload = {
@@ -704,20 +830,12 @@ def _describe_frames(frames: list, prompt: str, cfg: dict) -> str:
         req.add_header("x-opencode-session", "astrbot-douyin-vision")
     ctx = _ssl_ctx()
     # 本地补丁(one_try_20261128)：首要模型只试一次，失败立刻走兜底，不再退避重试
-    try:
-        with urllib.request.urlopen(req, timeout=180, context=ctx) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        text = (data["choices"][0]["message"]["content"] or "").strip()
-        if not text:
-            raise RuntimeError("视觉模型返回空内容")
-        return text
-    except Exception as e:
-        # ===== RATE_LIMIT_PATCH（2026-11-28）=====
-        # 原来 429 也照样退避重试三次，每段白等 70 秒（4s/10s/16s + 请求时间），
-        # 三段一条视频就是三分半。429 是确定性失败，直接抛出去走兜底。
-        if _is_rate_limited(e):
-            raise
-        raise
+    with urllib.request.urlopen(req, timeout=180, context=ctx) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    text = (data["choices"][0]["message"]["content"] or "").strip()
+    if not text:
+        raise RuntimeError("视觉模型返回空内容")
+    return text
 
 def _fetch_image(url: str, out_path: str) -> bool:
     """下载图文作品的图片（带 Referer，否则会被拒）。"""
@@ -913,42 +1031,73 @@ def _watch_post(
 _LOCAL_ASR = None
 
 
-def _stt_cfg() -> dict:
-    """音频转写模型：只看插件面板 ⑤「音频转写模型」填了什么。
+def _stt_choice(stt_follow: dict | None = None) -> dict:
+    """本地补丁(sttcloud_20270102)：解析本次音频转写怎么走。
 
-    留空      → {}，走本地 SenseVoice（不再自动去 AstrBot 里找任何 whisper 服务商）
-    供应商ID/模型名 → 走该供应商的云端 /audio/transcriptions
+    面板留空 → 用 AstrBot 已启用的云端语音转写；找不到就明确不可用，绝不默认本地。
+    供应商ID/模型名 → 仍走该供应商的云端 /audio/transcriptions。
+    明确写 local/本地 → 才使用本地 SenseVoice（需另装 funasr_onnx 和本地模型）。
     """
-    try:
-        path = os.path.join(
-            DATA, "config", PLUGIN_CFG_NAME
-        )
-        with open(path, encoding="utf-8-sig") as f:
-            raw = str(json.load(f).get("stt_model") or "").strip().replace("／", "/")
-    except Exception as e:
-        _vision_debug("读插件配置失败（stt_model）: %s" % e)
-        raw = ""
+    raw = str(_plugin_vision_raw("stt_model") or "").strip().replace("／", "/")
+    if raw.lower() in _LOCAL_STT_VALUES:
+        if _local_asr_model() is None:
+            return {
+                "mode": "none",
+                "cfg": {},
+                "reason": "本地 SenseVoice 不可用：需要另装 funasr_onnx 并准备本地模型",
+            }
+        return {"mode": "local", "cfg": {}, "reason": ""}
     if not raw:
-        return {}
+        if (
+            isinstance(stt_follow, dict)
+            and stt_follow.get("provider") is not None
+            and stt_follow.get("loop") is not None
+        ):
+            return {"mode": "provider", "cfg": stt_follow, "reason": ""}
+        return {
+            "mode": "none",
+            "cfg": {},
+            "reason": "未配置可用的云端音频转写：请先在 AstrBot 启用云端语音转写服务，或在本插件面板填写“供应商ID/模型名”",
+        }
     if "/" not in raw:
-        _vision_debug("面板 stt_model=%s：缺供应商ID/（应为 供应商ID/模型名），忽略" % raw)
-        return {}
+        return {
+            "mode": "none",
+            "cfg": {},
+            "reason": "音频转写模型格式不对：云端要填“供应商ID/模型名”；只想用本地 SenseVoice 请明确填“本地”",
+        }
     source, _, bare = raw.partition("/")
     source, bare = source.strip(), bare.strip()
     fb = _provider_from_astrbot(source)
     if not fb.get("key"):
-        _vision_debug("面板 stt_model=%s：供应商 %s 没配 key，忽略" % (raw, source))
-        return {}
+        return {
+            "mode": "none",
+            "cfg": {},
+            "reason": "指定的云端音频转写供应商 %s 没配 key" % source,
+        }
     base = (fb.get("base") or "").rstrip("/")
+    if not base or not bare:
+        return {
+            "mode": "none",
+            "cfg": {},
+            "reason": "音频转写模型配置不完整：需要供应商的接口地址和模型名",
+        }
     if "/v1" not in base:
         base += "/v1"
-    return {"key": fb["key"], "base": base, "model": bare}
+    return {"mode": "http", "cfg": {"key": fb["key"], "base": base, "model": bare}, "reason": ""}
 
 
-def _transcribe_cloud(mp4: str, workdir: str) -> dict:
+def _stt_cfg(stt_follow: dict | None = None) -> dict:
+    """返回云端转写配置；留空时自动选中的服务商对象也一并返回。"""
+    choice = _stt_choice(stt_follow)
+    if choice.get("mode") in ("http", "provider"):
+        return dict(choice.get("cfg") or {})
+    return {}
+
+
+def _transcribe_cloud(mp4: str, workdir: str, cfg: dict | None = None) -> dict:
     """云端音频转写：按面板 stt_model 指定的供应商 POST /audio/transcriptions。"""
-    cfg = _stt_cfg()
-    if not cfg:
+    cfg = cfg if cfg is not None else _stt_cfg()
+    if not cfg or not cfg.get("key"):
         return {"text": "", "ok": False, "reason": "未配置云端转写（面板 ⑤ 音频转写模型）"}
     mp3 = os.path.join(workdir, "audio_stt.mp3")
     try:
@@ -1093,37 +1242,74 @@ def _local_transcribe(path: str) -> dict:
                 pass
 
 
-def _asr_available() -> bool:
-    """有没有音频转写能力：面板填了云端模型算有，本地 SenseVoice 能加载也算有。"""
+def _stt_provider_transcribe(stt_follow: dict, mp4: str) -> str:
+    """在工作线程里等待原事件循环的 AstrBot 云端语音转写服务商返回。"""
+    provider = stt_follow.get("provider")
+    loop = stt_follow.get("loop")
+    if provider is None or loop is None:
+        raise RuntimeError("没有可用的云端语音转写服务商")
+    if loop.is_closed():
+        raise RuntimeError("主事件循环已关闭")
+
+    async def _call():
+        return await provider.get_text(mp4)
+
+    future = asyncio.run_coroutine_threadsafe(_call(), loop)
     try:
-        if _stt_cfg():
-            return True
-        return _local_asr_model() is not None
+        return str(future.result(timeout=180) or "").strip()
+    except Exception:
+        future.cancel()
+        raise
+
+
+def _asr_available(stt_follow: dict | None = None) -> bool:
+    """有没有可用转写：空白只认 AstrBot 云端服务商，本地仅在明确选择后生效。"""
+    try:
+        return _stt_choice(stt_follow).get("mode") != "none"
     except Exception:
         return False
 
 
 
 
-def _asr_worker(mp4: str, workdir: str, box: dict) -> None:
+def _asr_worker(mp4: str, workdir: str, box: dict, stt_follow: dict | None = None) -> None:
     """后台转写：结果塞进 box["r"]，异常也转成失败结果，不往外抛。
 
     本地补丁(asrpar_20261205)：转写和抽帧/视觉互不依赖，原来串行，
     抽帧那几十秒里云端转写只能干等；改成先起线程，用的时候再收。
     """
     try:
-        if _stt_cfg():
+        choice = _stt_choice(stt_follow)
+        mode = choice.get("mode")
+        if mode == "http":
             _vision_debug("转写：云端（面板 stt_model）")
-            r = _transcribe_cloud(mp4, workdir)
-            # 本地补丁(asrlog_20261207)：失败原因别吞掉，否则只看到"没有音频文字"
-            if not r.get("ok") or not str(r.get("text") or "").strip():
-                _vision_debug("转写失败：%s" % (r.get("reason") or "返回空"))
-            else:
-                _vision_debug("转写完成：%d 字" % len(str(r.get("text") or "")))
-            box["r"] = r
+            r = _transcribe_cloud(mp4, workdir, choice.get("cfg") or {})
+        elif mode == "provider":
+            _vision_debug("转写：云端（AstrBot 已启用的云端语音转写）")
+            try:
+                text = _stt_provider_transcribe(choice.get("cfg") or {}, mp4)
+                r = {"text": text, "ok": bool(text)}
+                if not text:
+                    r["reason"] = "转写返回空"
+            except Exception as e:
+                r = {
+                    "text": "",
+                    "ok": False,
+                    "reason": f"云端转写失败 {type(e).__name__} {str(e)[:80]}",
+                }
+        elif mode == "local":
+            _vision_debug("转写：本地 SenseVoice（面板明确选择本地）")
+            r = _local_transcribe(mp4)
         else:
-            _vision_debug("转写：本地 SenseVoice（面板 stt_model 留空）")
-            box["r"] = _local_transcribe(mp4)
+            r = {"text": "", "ok": False, "reason": choice.get("reason") or "没有可用的音频转写"}
+        # 本地补丁(asrlog_20261207)：失败原因别吞掉，否则只看到"没有音频文字"
+        if not r.get("ok") or not str(r.get("text") or "").strip():
+            _vision_debug("转写失败：%s" % (r.get("reason") or "返回空"))
+            if r.get("ok"):
+                r = {"text": "", "ok": False, "reason": r.get("reason") or "转写返回空"}
+        else:
+            _vision_debug("转写完成：%d 字" % len(str(r.get("text") or "")))
+        box["r"] = r
     except Exception as e:
         box["r"] = {
             "ok": False,
@@ -1131,7 +1317,7 @@ def _asr_worker(mp4: str, workdir: str, box: dict) -> None:
         }
 
 
-def _summarize_transcript(text: str, limit: int) -> str:
+def _summarize_transcript(text: str, limit: int, follow_cfg: dict | None = None) -> str:
     """转写稿超过 limit 字时，调面板 ⑧ 的转述模型压成摘要；模型不可用才硬截断。
 
     本地补丁(asrsum_20261205)：以前是 [:ASR_MAX_CHARS] 直接扔掉后半段，
@@ -1146,8 +1332,23 @@ def _summarize_transcript(text: str, limit: int) -> str:
         "什么、关键人名和数字；不评价、不引申、不编造。\n"
         "直接输出压缩后的稿子，不要任何解释。\n\n%s" % (limit, text)
     )
-    for cfg in (_vision_cfg(), _fallback_cfg()):
-        if not (cfg or {}).get("key"):
+    for cfg in (_vision_cfg(follow_cfg), _fallback_cfg()):
+        if (cfg or {}).get("provider") is not None:
+            try:
+                out = _main_provider_text(cfg, ask)
+                if out:
+                    _vision_debug(
+                        "转写 %d 字超过 %d，用主对话模型 %s 压成 %d 字"
+                        % (len(text), limit, cfg.get("model"), len(out))
+                    )
+                    return out[:limit]
+            except Exception as e:
+                _vision_debug(
+                    "转写压缩失败（主对话 %s）：%s %s"
+                    % (cfg.get("model"), type(e).__name__, str(e)[:60])
+                )
+            continue
+        if not cfg.get("key"):
             continue
         payload = {
             "model": cfg["model"],
@@ -1301,15 +1502,22 @@ def watch(
     keep_sheets: bool = False,
     sheet_dir: str = "",
     describe: bool = True,
+    follow_cfg: dict | None = None,
+    stt_follow: dict | None = None,
 ) -> dict:
     """看一条视频：分段喂给视觉模型，可选音轨转写。"""
-    cfg = _vision_cfg()
+    cfg = _vision_cfg(follow_cfg)
     # 本地补丁(viewmode_20261128)：自己看模式下不需要视觉模型 key
-    if describe and not cfg["key"]:
+    if describe and not (cfg.get("key") or cfg.get("provider") is not None):
         return {"ok": False, "reason": "没有视觉模型 key"}
-    # 本地补丁(asrgate_20261203)：with_asr 只是意愿，能不能转写看能力
-    if with_asr and not _asr_available():
-        with_asr = False
+    # 本地补丁(asrgate_20261203)：with_asr 只是意愿，能不能转写看能力。
+    # 本地补丁(sttcloud_20270102)：默认云端不可用时不静默装没看见，把原因随结果交回。
+    asr_note = ""
+    if with_asr:
+        _asr_choice = _stt_choice(stt_follow)
+        if _asr_choice.get("mode") == "none":
+            with_asr = False
+            asr_note = str(_asr_choice.get("reason") or "没有可用的音频转写")
 
     workdir = tempfile.mkdtemp(prefix="vv_")
     mp4 = os.path.join(workdir, "src.mp4")
@@ -1361,7 +1569,7 @@ def watch(
         # 跟它抢只会两边都慢；后面的视觉调用是在等网络，转写正好藏进那段等待里。
         if with_asr:
             asr_thread = threading.Thread(
-                target=_asr_worker, args=(mp4, workdir, asr_box), daemon=True
+                target=_asr_worker, args=(mp4, workdir, asr_box, stt_follow), daemon=True
             )
             asr_thread.start()
         groups = [frames_all[i:i + 180] for i in range(0, len(frames_all), 180)]
@@ -1414,7 +1622,6 @@ def watch(
                 descs.append(f"[第{gi + 1}段 {int(start)}s] {text}")
 
         transcript = ""
-        asr_note = ""
         parts = []
         if with_asr:
             # 本地补丁(asrpar_20261205)：这里只等后台线程的结果，走哪条路由线程自己判断
@@ -1430,7 +1637,7 @@ def watch(
             raw_transcript = " ".join(parts).strip()
             if len(raw_transcript) > ASR_MAX_CHARS:
                 # 本地补丁(asrsum_20261205)：超上限先让模型压缩，压不动才截断
-                transcript = _summarize_transcript(raw_transcript, ASR_MAX_CHARS)
+                transcript = _summarize_transcript(raw_transcript, ASR_MAX_CHARS, follow_cfg)
             else:
                 transcript = raw_transcript
 
@@ -1529,4 +1736,8 @@ def to_text(res: dict) -> str:
     tr = str(res.get("transcript") or "").strip()
     if tr:
         parts.append("【台词】" + tr)
+    else:
+        note = str(res.get("asr_note") or "").strip()
+        if note:
+            parts.append("【音频没转写】" + note)
     return "\n".join(parts)

@@ -297,7 +297,8 @@ class DouyinBridge:
         这里原来还留了 60 秒静默窗口，结果转发结束后她想补的那句感想
         发不出去（面板打不开、/dm/send 直接 400）。改成操作一结束立刻放开。
         """
-        return int(getattr(self, "_busy", 0)) > 0
+        # 本地补丁(tasklease_20270101)：整轮占用牌或临时忙计数任一为真都算忙。
+        return int(getattr(self, "_busy", 0)) > 0 or getattr(self, "_task_lease", None) is not None
 
     def _log(self, msg: str) -> None:
         """刷视频每一步都留一行，写进 steps.log，出岔子时按时间翻就能知道卡在哪。"""
@@ -805,6 +806,801 @@ class DouyinBridge:
                 sel or "")
         except Exception as e:
             return {"error": str(e)}
+
+    def dom_probe(self, sel: str = '[class*="comment-input"]') -> dict:
+        """只读探针(domprobe_20261231)：把命中元素的祖先链、是否被盖住、是否在浮层里都记下来。不点击、不导航。"""
+        try:
+            return self.page.evaluate(r"""(sel) => {
+                const rect = (e) => { const r = e.getBoundingClientRect(); return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), visible: r.width > 0 && r.height > 0}; };
+                const chain = (e) => {
+                    const out = [];
+                    let p = e;
+                    for (let i = 0; i < 14 && p; i++, p = p.parentElement) {
+                        const e2 = (p.getAttribute && p.getAttribute('data-e2e')) || '';
+                        const id = p.id || '';
+                        const c = (typeof p.className === 'string' ? p.className : '').trim();
+                        const r = p.getBoundingClientRect();
+                        out.push({tag: p.tagName, e2e: e2, id: id, cls: c.slice(0, 120), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)});
+                    }
+                    return out;
+                };
+                const covered = (e) => {
+                    const r = e.getBoundingClientRect();
+                    if (!(r.width > 0 && r.height > 0)) return null;
+                    try {
+                        const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                        return !!(t && (t === e || e.contains(t) || t.contains(e)));
+                    } catch (err) { return null; }
+                };
+                const inModal = (e) => {
+                    const m = document.querySelector('[data-e2e="modal-video-container"]');
+                    return !!(m && m.contains(e));
+                };
+                const els = [...document.querySelectorAll(sel)];
+                const out = els.map(e => {
+                    const cs = getComputedStyle(e);
+                    return Object.assign({cls: (typeof e.className === 'string' ? e.className : '').slice(0, 160), text: (e.innerText || '').slice(0, 300), covered: covered(e), inModal: inModal(e), display: cs.display, visibility: cs.visibility, opacity: cs.opacity, zIndex: cs.zIndex, chain: chain(e)}, rect(e));
+                });
+                return {ok: true, url: location.href, sel: sel, count: els.length, items: out};
+            }""", sel)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def ui_probe(self, action: str = "snapshot") -> dict:
+        """页面分层探针(ui_probe_20270101)：只读取各层评论框/浮层/图标；click_feed_comment 只点首页评论图标，不打字、不发布。"""
+        js = r"""() => {
+            const cls = (e) => (typeof e.className === 'string' ? e.className : '').trim();
+            const e2e = (e) => (e.getAttribute && e.getAttribute('data-e2e')) || '';
+            const rect = (e) => {
+                const r = e.getBoundingClientRect();
+                return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height),
+                        right: Math.round(r.right), bottom: Math.round(r.bottom)};
+            };
+            const style = (e) => {
+                const cs = getComputedStyle(e);
+                return {display: cs.display, visibility: cs.visibility, opacity: cs.opacity,
+                        pointerEvents: cs.pointerEvents, zIndex: cs.zIndex, position: cs.position};
+            };
+            const chain = (e, n) => {
+                const out = [];
+                let p = e;
+                for (let i = 0; i < n && p; i++, p = p.parentElement) {
+                    out.push({tag: p.tagName, id: p.id || '', e2e: e2e(p), cls: cls(p).slice(0, 120), rect: rect(p)});
+                }
+                return out;
+            };
+            const hit = (e) => {
+                const r = e.getBoundingClientRect();
+                if (!(r.width > 0 && r.height > 0)) return null;
+                let t = null;
+                try { t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); } catch (err) { return {error: String(err)}; }
+                if (!t) return null;
+                return {tag: t.tagName, id: t.id || '', e2e: e2e(t), cls: cls(t).slice(0, 120),
+                        text: (t.innerText || '').slice(0, 120), rect: rect(t),
+                        isSelfOrInsideTarget: !!(t === e || e.contains(t)),
+                        isAncestorOfTarget: !!(t !== e && t.contains(e)), chain: chain(t, 6)};
+            };
+            const modal = document.querySelector('[data-e2e="modal-video-container"]');
+            const inputs = [...document.querySelectorAll('[class*="comment-input"]')].map((e, idx) => {
+                const r = e.getBoundingClientRect();
+                return {idx: idx, tag: e.tagName, id: e.id || '', cls: cls(e).slice(0, 160), text: (e.innerText || '').slice(0, 300),
+                        rect: rect(e), style: style(e), inModal: !!(modal && modal.contains(e)),
+                        hitAtCenter: hit(e), chain: chain(e, 14)};
+            });
+            const modals = [...document.querySelectorAll('[data-e2e="modal-video-container"]')].map((e, idx) => {
+                return {idx: idx, cls: cls(e).slice(0, 160), rect: rect(e), style: style(e),
+                        textHead: (e.innerText || '').slice(0, 100), commentsInside: e.querySelectorAll('[data-e2e="comment-item"]').length};
+            });
+            const feeds = [...document.querySelectorAll('[data-e2e="feed-active-video"]')].map((e, idx) => {
+                const m = cls(e).match(/video_(\d+)/);
+                return {idx: idx, videoId: m ? m[1] : '', cls: cls(e).slice(0, 220), rect: rect(e), style: style(e),
+                        inModal: !!(modal && modal.contains(e)), commentsInside: e.querySelectorAll('[data-e2e="comment-item"]').length,
+                        inputInside: e.querySelectorAll('[class*="comment-input"]').length};
+            });
+            const icons = [...document.querySelectorAll('[data-e2e="feed-comment-icon"]')].map((e, idx) => {
+                return {idx: idx, tag: e.tagName, cls: cls(e).slice(0, 160), rect: rect(e), style: style(e), hitAtCenter: hit(e)};
+            });
+            const tabs = [...document.querySelectorAll('[role="tab"]')].map((e, idx) => {
+                const h = hit(e);
+                return {idx: idx, text: (e.innerText || '').trim(), cls: cls(e).slice(0, 200),
+                        selected: /\bsemi-tabs-tab-active\b/.test(cls(e)),
+                        ariaSelected: e.getAttribute('aria-selected') || '',
+                        rect: rect(e), style: style(e),
+                        hitAtCenter: h, hitOwn: !!(h && h.isSelfOrInsideTarget)};
+            });
+            const items = [...document.querySelectorAll('[data-e2e="comment-item"]')];
+            const ae = document.activeElement;
+            return {url: location.href, viewport: {w: innerWidth, h: innerHeight},
+                    active: ae ? {tag: ae.tagName, cls: cls(ae).slice(0, 160), contenteditable: (ae.getAttribute && ae.getAttribute('contenteditable')) || '', text: (ae.innerText || '').slice(0, 120)} : null,
+                    counts: {inputs: inputs.length, modals: modals.length, activeFeeds: feeds.length, commentItems: items.length,
+                             commentItemsInModal: items.filter(e => modal && modal.contains(e)).length,
+                             tabs: tabs.length, activeTabs: tabs.filter(t => t.selected).map(t => t.text)},
+                    inputs: inputs, modals: modals, feeds: feeds, icons: icons, tabs: tabs};
+        }"""
+
+        def snapshot():
+            try:
+                return self.page.evaluate(js)
+            except Exception as e:
+                return {"error": "%s: %s" % (type(e).__name__, e)}
+
+        act = (action or "snapshot").strip()
+        if act == "snapshot":
+            return {"ok": True, "action": act, "snapshot": snapshot()}
+        if act != "click_feed_comment":
+            return {"ok": False, "error": "未知只读探针动作: %s" % act}
+        out = {"ok": False, "action": act}
+        shot_dir = os.path.join(_BASE, "logs", "ui_probe")
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_" + str(int(time.time() * 1000) % 1000).zfill(3)
+        try:
+            os.makedirs(shot_dir, exist_ok=True)
+        except Exception:
+            pass
+        try:
+            out["before"] = snapshot()
+            try:
+                p_before = os.path.join(shot_dir, stamp + "_before.png")
+                self.page.screenshot(path=p_before)
+                out["before_shot"] = p_before
+            except Exception as e:
+                out["before_shot_error"] = str(e)
+            cands = self.page.evaluate(r"""() => {
+                const out = [];
+                const icons = [...document.querySelectorAll('[data-e2e="feed-comment-icon"]')];
+                for (let i = 0; i < icons.length; i++) {
+                    const e = icons[i]; const r = e.getBoundingClientRect(); const cs = getComputedStyle(e);
+                    if (r.width < 10 || r.height < 10 || r.x < 0 || r.y < 0 || r.right > innerWidth || r.bottom > innerHeight) continue;
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+                    const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                    if (!(t && (t === e || e.contains(t)))) continue;
+                    out.push({i: i, x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height});
+                }
+                return out;
+            }""")
+            out["candidates"] = cands
+            if not cands:
+                out["error"] = "没找到中心点可命中的首页评论图标"
+                return out
+            c = cands[0]
+            self.page.mouse.click(c["x"], c["y"])
+            self.page.wait_for_timeout(2500)
+            out["clicked"] = {"x": round(c["x"], 1), "y": round(c["y"], 1), "w": round(c["w"], 1), "h": round(c["h"], 1)}
+            out["after"] = snapshot()
+            try:
+                p_after = os.path.join(shot_dir, stamp + "_after.png")
+                self.page.screenshot(path=p_after)
+                out["after_shot"] = p_after
+            except Exception as e:
+                out["after_shot_error"] = str(e)
+            out["ok"] = True
+            return out
+        except Exception as e:
+            out["error"] = "%s: %s" % (type(e).__name__, e)
+            return out
+
+    def notice_probe(self) -> dict:
+        """只读探针：读互动消息面板每行的文本、属性和 React 数据里的编号候选。"""
+        try:
+            return self.page.evaluate(r"""() => {
+                const root = document.querySelector('[data-e2e="listDlgTest-container"]');
+                if (!root) return {ok:false, reason:'no_panel', url: location.href};
+                const rows = [...root.querySelectorAll('[tabindex]')];
+                const out = [];
+                const seen = new Set();
+                const short = (v, d=0) => {
+                    if (v == null) return v;
+                    const t = typeof v;
+                    if (t === 'string') return v.length > 160 ? v.slice(0,160)+'…' : v;
+                    if (t === 'number' || t === 'boolean') return v;
+                    if (t === 'function') return '[fn]';
+                    if (d > 2) return '[deep]';
+                    if (Array.isArray(v)) return v.slice(0,5).map(x=>short(x,d+1));
+                    if (t === 'object') {
+                        const o = {}; let n=0;
+                        for (const k of Object.keys(v)) {
+                            if (n++ >= 25) break;
+                            if (/^(children|_owner|_store|stateNode|return|child|sibling|alternate|ref|updateQueue|dependencies|memoizedState|memoizedProps|pendingProps|elementType|type|key|index|actualDuration|actualStartTime|selfBaseDuration|treeBaseDuration|_debugInfo|_debugOwner|_debugSource|_debugNeedsRemount|_debugHookTypes)$/.test(k)) continue;
+                            try { o[k] = short(v[k], d+1); } catch(e) { o[k] = '[err]'; }
+                        }
+                        return o;
+                    }
+                    return String(v);
+                };
+                for (const r of rows) {
+                    if (seen.has(r)) continue; seen.add(r);
+                    const item = {tag:r.tagName, cls:(typeof r.className==='string'?r.className:'').slice(0,100), id:r.id||'', text:(r.innerText||'').slice(0,160), attrs:{}};
+                    for (const a of r.attributes||[]) if (a.name.startsWith('data-')||a.name==='aria-label'||a.name==='title'||a.name==='role'||a.name==='tabindex') item.attrs[a.name]=(a.value||'').slice(0,100);
+                    const fk = Object.keys(r).filter(k=>k.startsWith('__reactFiber$')||k.startsWith('__reactProps$')||k.startsWith('__reactInternalInstance$'));
+                    item.fiberKeys = fk.map(k=>k.slice(0,30));
+                    for (const k of fk) {
+                        if (k.startsWith('__reactProps$')) { try { item.props = short(r[k]); } catch(e) { item.props='[err]'; } }
+                        if (k.startsWith('__reactFiber$')) {
+                            try {
+                                let f = r[k]; const chain=[];
+                                for (let i=0;i<10 && f;i++,f=f.return) {
+                                    const p = f.memoizedProps || f.pendingProps;
+                                    if (p && typeof p==='object') {
+                                        const keys = Object.keys(p).filter(x=>!/^(children|ref|key|style|className|on[A-Z])$/.test(x));
+                                        if (keys.length) chain.push({level:i, keys:keys.slice(0,20), sample:short(p)});
+                                    }
+                                }
+                                item.fiberChain = chain;
+                            } catch(e) { item.fiberChain='[err]'; }
+                        }
+                    }
+                    out.push(item);
+                }
+                return {ok:true, url:location.href, rowCount:rows.length, rows:out};
+            }""")
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def notice_open_test(self) -> dict:
+        """只读探针：试 hover/click 打开互动消息面板。"""
+        def is_open():
+            try:
+                return bool(self.page.evaluate(
+                    "() => { const d=document.querySelector('[data-e2e=\"listDlgTest-container\"]');"
+                    " return !!(d && (d.offsetParent || d.getClientRects().length)); }"
+                ))
+            except Exception:
+                return False
+
+        out = {"url": self.page.url, "already": is_open()}
+        if out["already"]:
+            try:
+                self.page.mouse.move(10, 10)
+                self.page.wait_for_timeout(1200)
+                out["closed_by_move"] = not is_open()
+            except Exception as e:
+                out["move_error"] = str(e)
+        if is_open():
+            return out
+        try:
+            loc = self.page.get_by_text("通知", exact=True)
+            out["text_count"] = loc.count()
+            if loc.count():
+                el = loc.first
+                out["tag"] = el.evaluate("e => e.tagName")
+                out["outer"] = el.evaluate("e => (e.outerHTML||'').slice(0,600)")
+                try:
+                    el.hover(timeout=5000)
+                    self.page.wait_for_timeout(1500)
+                    out["hover_open"] = is_open()
+                except Exception as e:
+                    out["hover_error"] = str(e)
+                if not out.get("hover_open"):
+                    try:
+                        el.locator("xpath=..").hover(timeout=5000)
+                        self.page.wait_for_timeout(1500)
+                        out["parent_hover_open"] = is_open()
+                    except Exception as e:
+                        out["parent_hover_error"] = str(e)
+                if not out.get("hover_open") and not out.get("parent_hover_open"):
+                    try:
+                        el.click(timeout=5000)
+                        self.page.wait_for_timeout(1500)
+                        out["click_open"] = is_open()
+                    except Exception as e:
+                        out["click_error"] = str(e)
+        except Exception as e:
+            out["error"] = str(e)
+        return out
+
+    def self_uid_probe(self) -> dict:
+        """只读探针：找当前登录账号自己的 sec_uid/uid 候选。"""
+        try:
+            return self.page.evaluate(r"""() => {
+                const out = {url: location.href, storeKeys: [], candidates: [], navLinks: [], curLoginUserInfo: null, userProfileStoreKeys: [], sampleKeys: [], sample: null};
+                try { out.storeKeys = Object.keys(window.userInfoStore || {}); } catch(e) {}
+                try {
+                    const c = (window.userInfoStore && window.userInfoStore.curLoginUserInfo) || {};
+                    out.curLoginUserInfo = {keys: Object.keys(c), uid: c.uid, sec_uid: c.sec_uid, secUid: c.secUid, unique_id: c.unique_id, uniqueId: c.uniqueId, nickname: c.nickname, nickName: c.nickName, short_id: c.short_id, shortId: c.shortId};
+                } catch(e) { out.curLoginError = String(e); }
+                try { out.userProfileStoreKeys = Object.keys((window.userInfoStore && window.userInfoStore.userProfileStore) || {}); } catch(e) {}
+                try {
+                    const m = window.userInfoStore && window.userInfoStore.usersInfoMap;
+                    if (m) {
+                        const keys = Object.keys(m);
+                        if (keys.length) {
+                            const first = m[keys[0]] || {};
+                            out.sampleKeys = Object.keys(first);
+                            out.sample = first;
+                        }
+                        for (const k of keys) {
+                            const v = m[k] || {};
+                            out.candidates.push({key:k, uid:v.uid, sec_uid:v.sec_uid, secUid:v.secUid, unique_id:v.unique_id, uniqueId:v.uniqueId, nickname:v.nickname, nickName:v.nickName});
+                        }
+                    }
+                } catch(e) { out.mapError = String(e); }
+                try {
+                    document.querySelectorAll('a[href*="/user/"]').forEach(a => {
+                        const r = a.getBoundingClientRect();
+                        if (r.y < 180 && r.width > 0 && r.height > 0) out.navLinks.push({href:a.getAttribute('href'), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height), cls:(typeof a.className==='string'?a.className:'').slice(0,80)});
+                    });
+                } catch(e) {}
+                return out;
+            }""")
+        except Exception as e:
+            return {"error": str(e)}
+
+    def at_probe(self, modal_id: str = "7698682598307220187", query: str = "克") -> dict:
+        """只读探针：在评论输入框打一个 @，看会不会出选人下拉；不发布，最后清空并关页。"""
+        out = {"modal_id": modal_id}
+        try:
+            self._open_video_page(modal_id)
+            self.comments_for(modal_id, 1)
+            inputs = self.page.locator('[class*="comment-input"]:visible')
+            out["input_count"] = inputs.count()
+            inp = inputs.first
+            box = inp.bounding_box()
+            out["box"] = box
+            if box:
+                self.page.mouse.click(box["x"] + box["width"] * 0.4, box["y"] + box["height"] / 2)
+                self.page.wait_for_timeout(800)
+            ed = inp.locator('[contenteditable="true"]')
+            out["editors_after_click"] = ed.count()
+            if not ed.count():
+                ed = self.page.locator('[contenteditable="true"]:visible')
+                out["visible_editors_after_click"] = ed.count()
+            if not ed.count():
+                out["input_html"] = inp.evaluate("e => (e.outerHTML||'').slice(0,800)")
+                return out
+            editor = ed.first
+            editor.click()
+            self.page.wait_for_timeout(500)
+            self.page.keyboard.type("@")
+            self.page.wait_for_timeout(1800)
+            out["after_at"] = self.page.evaluate(r"""() => {
+                const out = [];
+                const els = [...document.querySelectorAll('div,ul,li,section')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 20) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+                    const t = (el.innerText || '').trim();
+                    return t && t.length < 500 && /@|克鱼|Q|用户|搜索/.test(t);
+                });
+                for (const el of els.slice(0, 40)) {
+                    const r = el.getBoundingClientRect();
+                    out.push({tag:el.tagName, cls:(typeof el.className==='string'?el.className:'').slice(0,80), text:(el.innerText||'').slice(0,200), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+                }
+                return out;
+            }""")
+            self.page.keyboard.type(query)
+            self.page.wait_for_timeout(1800)
+            out["after_at_ke"] = self.page.evaluate(r"""() => {
+                const out = [];
+                const els = [...document.querySelectorAll('div,ul,li,section')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 20) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+                    const t = (el.innerText || '').trim();
+                    return t && t.length < 500 && /@|克鱼|Q|用户|搜索/.test(t);
+                });
+                for (const el of els.slice(0, 40)) {
+                    const r = el.getBoundingClientRect();
+                    out.push({tag:el.tagName, cls:(typeof el.className==='string'?el.className:'').slice(0,80), text:(el.innerText||'').slice(0,200), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+                }
+                return out;
+            }""")
+            try:
+                out["editor_after_at_ke"] = editor.inner_text(timeout=1000)
+            except Exception as e:
+                out["editor_text_error"] = str(e)
+            out["near_after_at_ke"] = self.page.evaluate(r"""() => {
+                const out = [];
+                const ed = document.querySelector('[contenteditable="true"]');
+                const er = ed ? ed.getBoundingClientRect() : {top:0,bottom:900};
+                const els = [...document.querySelectorAll('div,ul,li,span')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 30 || r.height < 14) return false;
+                    if (r.bottom < er.top - 600 || r.top > er.bottom + 100) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+                    const t = (el.innerText || '').trim();
+                    const cls = (typeof el.className === 'string' ? el.className : '');
+                    return (t.includes('克鱼斯汀娜') || /mention|suggest|dropdown|popup|listbox|option|at-list|atList/i.test(cls)) && t.length < 300;
+                });
+                for (const el of els.slice(0, 30)) {
+                    const r = el.getBoundingClientRect();
+                    out.push({tag:el.tagName, cls:(typeof el.className==='string'?el.className:'').slice(0,100), text:(el.innerText||'').slice(0,200), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+                }
+                return out;
+            }""")
+            try:
+                self.page.screenshot(path=r"C:\Users\啊\Documents\deepseek-harness\工作区\(3)astrbot运维组\.research\comment_notice_listen_20261230\at_probe_editor.png")
+                out["screenshot"] = "saved"
+            except Exception as e:
+                out["screenshot_error"] = str(e)
+            out["near_all"] = self.page.evaluate(r"""() => {
+                const out = [];
+                const els = [...document.querySelectorAll('div,ul,li,span,button')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 30 || r.width > 500 || r.height < 14 || r.height > 120) return false;
+                    if (r.x < 700 || r.x > 1400 || r.y < 300 || r.y > 850) return false;
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+                    const t = (el.innerText || '').trim();
+                    return t.length > 0 && t.length < 120;
+                });
+                for (const el of els.slice(0, 60)) {
+                    const r = el.getBoundingClientRect();
+                    out.push({tag:el.tagName, cls:(typeof el.className==='string'?el.className:'').slice(0,100), role:el.getAttribute('role')||'', text:(el.innerText||'').slice(0,120), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+                }
+                return out;
+            }""")
+            out["roles"] = self.page.evaluate(r"""() => {
+                const out = [];
+                document.querySelectorAll('[role="listbox"],[role="option"],[role="menu"],[role="menuitem"],[role="tooltip"]').forEach(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 10 || r.height < 10) return;
+                    out.push({tag:el.tagName, cls:(typeof el.className==='string'?el.className:'').slice(0,100), role:el.getAttribute('role'), text:(el.innerText||'').slice(0,200), x:Math.round(r.x), y:Math.round(r.y), w:Math.round(r.width), h:Math.round(r.height)});
+                });
+                return out;
+            }""")
+            try:
+                out["editor_parent_html"] = editor.evaluate("e => (e.parentElement && e.parentElement.outerHTML || '').slice(0,1500)")
+            except Exception as e:
+                out["editor_parent_error"] = str(e)
+            out["mention_list"] = self.page.evaluate(r"""() => {
+                const list = document.querySelector('[id^="mentions-list"]');
+                const opts = [...document.querySelectorAll('[id^="mention-option"]')];
+                return {listId: list ? list.id : '', listText: list ? (list.innerText || '').slice(0, 500) : '', listHtml: list ? (list.outerHTML || '').slice(0, 1500) : '', options: opts.map(o => ({id: o.id, text: (o.innerText || '').slice(0, 100), html: (o.outerHTML || '').slice(0, 300)}))};
+            }""")
+            if query == "Q":
+                try:
+                    cands = self.page.get_by_text("Q", exact=True)
+                    out["q_count"] = cands.count()
+                    for i in range(cands.count()):
+                        b = cands.nth(i).bounding_box()
+                        out["q_%d_box" % i] = b
+                        if b and b["y"] > 600 and b["x"] > 900:
+                            cands.nth(i).click()
+                            self.page.wait_for_timeout(500)
+                            out["clicked_q"] = True
+                            out["editor_after_select"] = editor.inner_text(timeout=1000)
+                            break
+                except Exception as e:
+                    out["q_select_error"] = str(e)
+            try:
+                opt = self.page.locator('[id^="mention-option"]').first
+                if opt.count():
+                    opt.click()
+                    self.page.wait_for_timeout(500)
+                    out["editor_after_select"] = editor.inner_text(timeout=1000)
+            except Exception as e:
+                out["select_error"] = str(e)
+            try:
+                self.page.keyboard.press("Control+A")
+                self.page.keyboard.press("Backspace")
+                self.page.wait_for_timeout(300)
+                out["editor_after_clear"] = editor.inner_text(timeout=1000)
+            except Exception as e:
+                out["clear_error"] = str(e)
+            try:
+                self._click_close_detail()
+            except Exception as e:
+                out["close_error"] = str(e)
+            return out
+        except Exception as e:
+            return {"error": str(e), **out}
+
+    def _notice_panel_open(self) -> bool:
+        try:
+            return bool(self.page.evaluate(
+                "() => { const d=document.querySelector('[data-e2e=\"listDlgTest-container\"]');"
+                " return !!(d && (d.offsetParent || d.getClientRects().length)); }"
+            ))
+        except Exception:
+            return False
+
+    def _open_notice_panel(self) -> bool:
+        if self._notice_panel_open():
+            return True
+        try:
+            loc = self.page.get_by_text("通知", exact=True)
+            if loc.count():
+                loc.first.hover(timeout=5000)
+                self.page.wait_for_timeout(1500)
+                return self._notice_panel_open()
+        except Exception as e:
+            self._log("打开互动消息面板失败: %s" % e)
+        return False
+
+    def notice_list(self) -> dict:
+        """打开互动消息面板，返回每条通知的原始 notice 数据（含 nid_str）。读完把鼠标挪开，让面板收起。"""
+        if not self._open_notice_panel():
+            return {"ok": False, "reason": "no_panel", "url": self.page.url}
+        try:
+            res = self.page.evaluate(r"""() => {
+                const root = document.querySelector('[data-e2e="listDlgTest-container"]');
+                if (!root) return {ok:false, reason:'no_panel', url:location.href};
+                const rows = [...root.querySelectorAll('[tabindex]')];
+                const out = [];
+                for (const r of rows) {
+                    const fk = Object.keys(r).find(k => k.startsWith('__reactFiber$'));
+                    if (!fk) continue;
+                    let f = r[fk]; let notice = null;
+                    for (let i=0;i<12 && f;i++,f=f.return) {
+                        const p = f.memoizedProps || f.pendingProps;
+                        if (p && p.notice && p.notice.nid_str) { notice = p.notice; break; }
+                    }
+                    if (notice) out.push(notice);
+                }
+                return {ok:true, url:location.href, items:out};
+            }""")
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        try:
+            self.page.mouse.move(640, 450)
+            self.page.wait_for_timeout(600)
+            if self._notice_panel_open():
+                self.page.mouse.move(500, 500)
+                self.page.wait_for_timeout(600)
+            res["panel_closed"] = not self._notice_panel_open()
+        except Exception as e:
+            res["panel_close_error"] = str(e)
+        return res
+
+    def notice_open(self, nid_str: str) -> dict:
+        """点开指定 nid_str 的通知，等视频详情/评论区出现。"""
+        nid = str(nid_str or "").strip()
+        if not nid:
+            return {"ok": False, "error": "缺少通知编号"}
+        if not self._open_notice_panel():
+            return {"ok": False, "reason": "no_panel", "url": self.page.url}
+        try:
+            idx = self.page.evaluate(r"""(nid) => {
+                const root = document.querySelector('[data-e2e="listDlgTest-container"]');
+                if (!root) return -1;
+                const rows = [...root.querySelectorAll('[tabindex]')];
+                for (let i=0;i<rows.length;i++) {
+                    const r = rows[i];
+                    const fk = Object.keys(r).find(k => k.startsWith('__reactFiber$'));
+                    if (!fk) continue;
+                    let f = r[fk];
+                    for (let j=0;j<12 && f;j++,f=f.return) {
+                        const p = f.memoizedProps || f.pendingProps;
+                        if (p && p.notice && p.notice.nid_str === nid) {
+                            let el = r;
+                            for (let k=0;k<10 && el;k++,el=el.parentElement) {
+                                const rect = el.getBoundingClientRect();
+                                if (rect.width > 200 && rect.height > 40) {
+                                    el.setAttribute('data-notice-nid', nid);
+                                    return i;
+                                }
+                            }
+                            r.setAttribute('data-notice-nid', nid);
+                            return i;
+                        }
+                    }
+                }
+                return -1;
+            }""", nid)
+            if idx is None or idx < 0:
+                return {"ok": False, "reason": "not_found", "nid_str": nid}
+            row = self.page.locator('[data-notice-nid="%s"]' % nid).first
+            info = row.evaluate("e => ({tag:e.tagName, cls:(typeof e.className==='string'?e.className:'').slice(0,80), text:(e.innerText||'').slice(0,80)})")
+            row.click()
+            self.page.wait_for_timeout(3500)
+            return {"ok": True, "nid_str": nid, "row": info, "url": self.page.url, "comment_open": self._comment_panel_open()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def read_floor(self) -> dict:
+        """读当前评论区第一楼（顶层 + 楼中楼）和视频标题/作者。"""
+        try:
+            return self.page.evaluate(r"""() => {
+                const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                if (!modal) return {ok:false, reason:'no_modal', url:location.href};
+                const descEl = modal.querySelector('[data-e2e="video-desc"]');
+                const desc = descEl ? (descEl.innerText || '').trim() : '';
+                const avatar = modal.querySelector('a[data-e2e="video-avatar"]');
+                const authorHref = avatar ? (avatar.getAttribute('href') || '') : '';
+                const selfSec = (window.userInfoStore && window.userInfoStore.curLoginUserInfo && window.userInfoStore.curLoginUserInfo.sec_uid) || '';
+                const items = [...modal.querySelectorAll('[data-e2e="comment-item"]')];
+                const top = items.find(el => !el.parentElement.closest('[data-e2e="comment-item"]'));
+                if (!top) return {ok:false, reason:'no_comment', url:location.href, desc, authorHref, selfSec};
+                const floor = [top, ...items.filter(el => el !== top && top.contains(el))];
+                const out = [];
+                for (const el of floor) {
+                    const lines = (el.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+                    const links = [...el.querySelectorAll('a[href*="/user/MS4wLjAB"]')].map(a => ({href:a.getAttribute('href') || '', text:(a.innerText || '').trim().slice(0, 80)}));
+                    const parentEl = el.parentElement ? el.parentElement.closest('[data-e2e="comment-item"]') : null;
+                    const parentIndex = parentEl ? floor.indexOf(parentEl) : -1;
+                    let likes = '';
+                    const st = el.querySelector('[class*="comment-item-stats-container"]');
+                    if (st) {
+                        const first = ((st.innerText || '').split('\n').map(s => s.trim()).filter(Boolean)[0]) || '';
+                        if (/^\d[\d,\.]*\s*(万|w|W)?$/.test(first)) likes = first;
+                    }
+                    out.push({lines, links, parentIndex, likes});
+                }
+                return {ok:true, url:location.href, desc, authorHref, selfSec, items:out};
+            }""")
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def begin_comment_task(self) -> dict:
+        self._busy = int(getattr(self, "_busy", 0)) + 1
+        return {"ok": True, "busy": self._busy}
+
+    def end_comment_task(self) -> dict:
+        self._busy = max(0, int(getattr(self, "_busy", 1)) - 1)
+        return {"ok": True, "busy": self._busy}
+
+    # 本地补丁(tasklease_20270101)：整轮任务占用牌。旧的 comment_task 计数仅留作兼容。
+    def task_lease_acquire(self, owner: str, token: str = "") -> dict:
+        """非阻塞拿牌：仅同 owner+同 token 的重复请求幂等返回原牌；其它占用一律 busy。"""
+        owner = str(owner or "").strip()
+        if not owner:
+            return {"ok": False, "error": "owner required"}
+        token = str(token or "")
+        cur = getattr(self, "_task_lease", None)
+        if cur is not None:
+            # 客户端自报 token：第一次可能已发牌但响应丢了，同 owner+同 token 重试直接认回原牌。
+            if token and cur.get("owner") == owner and str(cur.get("token") or "") == token:
+                self._log("task_lease: retry(already) owner=%s token=%s" % (owner, token))
+                return {"ok": True, "owner": owner, "token": token, "already": True}
+            return {"ok": False, "busy": True, "owner": cur.get("owner", "")}
+        if int(getattr(self, "_busy", 0)) > 0:
+            return {"ok": False, "busy": True, "owner": ""}
+        if token:
+            self._log("task_lease: acquire(client token) owner=%s token=%s" % (owner, token))
+        else:
+            # 旧调用不传 token：保留旧式服务端生成（单调序号防同刻重值）。
+            seq = int(getattr(self, "_task_lease_seq", 0)) + 1
+            self._task_lease_seq = seq
+            token = "%s:%d:%d" % (owner, time.time_ns(), seq)
+            self._log("task_lease: acquire(server token) owner=%s token=%s" % (owner, token))
+        self._task_lease = {"owner": owner, "token": token, "since": time.time()}
+        return {"ok": True, "owner": owner, "token": token}
+
+    def task_lease_release(self, token: str) -> dict:
+        """按 token 释放；不匹配时不能释放别人的牌；无牌/重复释放均幂等返回 ok。"""
+        cur = getattr(self, "_task_lease", None)
+        if cur is None:
+            return {"ok": True, "released": False}
+        if not token or str(cur.get("token") or "") != str(token):
+            self._log("task_lease: release 被拒（token_mismatch）当前 owner=%s" % cur.get("owner"))
+            return {
+                "ok": False,
+                "released": False,
+                "reason": "token_mismatch",
+                "owner": cur.get("owner"),
+            }
+        self._task_lease = None
+        self._log("task_lease: release owner=%s token=%s" % (cur.get("owner"), token))
+        return {"ok": True, "released": True, "owner": cur.get("owner")}
+
+    def _dm_allowed_while_lease(self) -> bool:
+        """仅 recv 自己持牌时放行私信读/卡片解析；comment/browse 持牌照旧拦私信。"""
+        cur = getattr(self, "_task_lease", None)
+        return bool(cur) and cur.get("owner") == "recv"
+
+    def close_detail(self) -> dict:
+        try:
+            found = self.page.evaluate(r"""() => {
+                const els = [...document.querySelectorAll('button,[role="button"],div,span,svg')].filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 10 || r.height < 10) return false;
+                    if (r.x > 220 || r.y > 260) return false;
+                    const label = (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+                    const text = (el.innerText || '').trim();
+                    return /关闭|close|×|✕|✖/.test(label) || text === '×' || text === '✕';
+                });
+                if (!els.length) return null;
+                const el = els[0];
+                el.setAttribute('data-close-x', '1');
+                return {tag: el.tagName, cls: (typeof el.className === 'string' ? el.className : '').slice(0, 80), label: (el.getAttribute('aria-label') || el.getAttribute('title') || '').slice(0, 80)};
+            }""")
+            if found:
+                self.page.locator('[data-close-x="1"]').first.click()
+                self.page.wait_for_timeout(1200)
+                if "modal_id=" not in (self.page.url or ""):
+                    return {"ok": True, "url": self.page.url, "via": "dom", "clicked": found}
+            for xy in [(53, 84), (105, 123), (65, 155)]:
+                self.page.mouse.click(xy[0], xy[1])
+                self.page.wait_for_timeout(1200)
+                if "modal_id=" not in (self.page.url or ""):
+                    return {"ok": True, "url": self.page.url, "via": "coord", "xy": list(xy)}
+            return {"ok": False, "error": "close failed", "url": self.page.url}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # 本地补丁(replypick_20270101)：只在当前作品详情层内选评论输入框外层容器，
+    # 避免通知打开作品详情时选到底层首页推荐流里被盖住的输入框。
+    _REPLY_INPUT_PICK_JS = r"""(mid) => {
+        const out = {ok: false, reason: "", scope: "", inModal: false, path: location.pathname || "",
+                     modalCount: 0, matchedModals: 0, rect: null, cls: "", text: ""};
+        const m = String(mid || "").trim();
+        const visible = (el) => {
+            const r = el.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) return false;
+            const cs = window.getComputedStyle(el);
+            if (cs.display === "none" || cs.visibility === "hidden") return false;
+            if (parseFloat(cs.opacity || "1") <= 0) return false;
+            return true;
+        };
+        const findInput = (root) => {
+            for (const el of root.querySelectorAll('[class*="comment-input-container"]')) {
+                if (!visible(el)) continue;
+                const r = el.getBoundingClientRect();
+                let top = null;
+                try { top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); } catch (err) { top = null; }
+                if (!(top && (top === el || el.contains(top)))) continue;
+                return el;
+            }
+            return null;
+        };
+        try {
+            document.querySelectorAll('[data-dy-reply-target]').forEach(e => e.removeAttribute('data-dy-reply-target'));
+            if (!m) { out.reason = "缺少作品编号"; return out; }
+            const modals = [...document.querySelectorAll('[data-e2e="modal-video-container"]')].filter(visible);
+            let root = null;
+            if (modals.length) {
+                out.inModal = true;
+                out.modalCount = modals.length;
+                const want = "video_" + m;
+                const matched = modals.filter(mo =>
+                    [...mo.querySelectorAll('[data-e2e="feed-active-video"]')].some(v => v.classList.contains(want)));
+                out.matchedModals = matched.length;
+                if (!matched.length) { out.reason = "可见作品浮层里没有当前目标视频 " + m; return out; }
+                for (let i = matched.length - 1; i >= 0 && !root; i--) root = findInput(matched[i]);
+                out.scope = "modal";
+            } else {
+                const esc = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                if (!new RegExp("^/(?:video|note)/" + esc + "/?$").test(out.path)) {
+                    out.reason = "没有可见作品浮层，当前也不是 /video|/note/<mid> 整页详情";
+                    return out;
+                }
+                root = findInput(document.body);
+                out.scope = "fullpage";
+            }
+            if (!root) {
+                out.reason = (out.scope === "modal" ? "当前目标作品浮层里" : "整页详情里")
+                    + "没有可见且中心未被遮挡的评论输入框外层容器";
+                return out;
+            }
+            root.setAttribute('data-dy-reply-target', '1');
+            const r = root.getBoundingClientRect();
+            out.ok = true;
+            out.rect = {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
+            out.cls = (typeof root.className === 'string' ? root.className : '').slice(0, 160);
+            out.text = (root.innerText || '').trim().slice(0, 80);
+            return out;
+        } catch (e) {
+            out.ok = false;
+            out.reason = "JS异常: " + (e && e.message ? e.message : String(e));
+            return out;
+        }
+    }"""
+
+    def _pick_reply_input(self, mid: str):
+        """在当前作品详情层内选可见且中心未被遮挡的评论输入框外层容器。
+
+        返回 (locator_or_None, info)。选不到时 locator 为 None，调用方不得回退到全局第一个输入框。
+        """
+        info = {"ok": False, "reason": "未执行"}
+        try:
+            res = self.page.evaluate(self._REPLY_INPUT_PICK_JS, str(mid or "").strip())
+            if isinstance(res, dict):
+                info = res
+        except Exception as e:
+            info = {"ok": False, "reason": "evaluate异常: %s: %s" % (type(e).__name__, e)}
+        if info.get("ok"):
+            rule = self.page.locator('[data-dy-reply-target="1"]')
+            self._log("reply_input: 选中 scope=%s inModal=%s path=%s modal=%s/%s rect=%s cls=%s 文本=%r" % (
+                info.get("scope"), info.get("inModal"), str(info.get("path") or "")[:80],
+                info.get("matchedModals"), info.get("modalCount"), info.get("rect"),
+                info.get("cls"), str(info.get("text") or "")[:16]))
+            return rule, info
+        self._log("reply_input: 未选中 mid=%s scope=%s inModal=%s path=%s modal=%s/%s reason=%s" % (
+            str(mid or "")[:40], info.get("scope"), info.get("inModal"), str(info.get("path") or "")[:80],
+            info.get("matchedModals"), info.get("modalCount"), str(info.get("reason") or "")[:160]))
+        return None, info
 
     def post_detail(self, modal_id: str) -> dict:
         """抓图文作品：正文 + 图片地址（视频作品也会返回正文）。
@@ -1528,10 +2324,12 @@ class DouyinBridge:
             res.update({"target": target, "author": author, "text": (text or "")[:40], "modal_id": mid})
             self._log("share_comment: %s → %s" % (
                 (author or "?")[:12], "成功" if res.get("ok") else "没发出去"))
-            if res.get("ok"):
-                self._click_close_detail()
             return res
         finally:
+            try:
+                self.back_to_feed()
+            except Exception:
+                pass
             try:
                 self._close_extra_pages()
             except Exception:
@@ -1546,7 +2344,9 @@ class DouyinBridge:
             return {"ok": False, "error": "缺少作品编号或评论内容"}
         self._open_video_page(mid)
         self._open_note_comments()
-        rule = self.page.locator('[class*="comment-input"]:visible').first
+        rule, pick_info = self._pick_reply_input(mid)
+        if rule is None:
+            return {"ok": False, "error": "没找到当前作品详情里的评论输入框", "pick": pick_info}
         rule.scroll_into_view_if_needed()
         box = rule.bounding_box()
         self.page.mouse.click(box["x"] + box["width"] * 0.4, box["y"] + box["height"] / 2)
@@ -1576,6 +2376,581 @@ class DouyinBridge:
         if not cleared:
             return {"ok": False, "error": "发布后评论输入框没有清空，无法确认评论已发出"}
         return {"ok": True}
+
+    # 本地补丁(replydiag_20261231)：楼中楼“回复”环节现场诊断。只读页面状态、写截图和步骤记录，不改发送判断。
+    _REPLY_DIAG_STATE_JS = r"""() => {
+        const rect = (e) => {
+            const r = e.getBoundingClientRect();
+            return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), visible: r.width > 0 && r.height > 0};
+        };
+        const chain = (e) => {
+            const out = [];
+            let p = e;
+            for (let i = 0; i < 14 && p; i++, p = p.parentElement) {
+                const e2 = (p.getAttribute && p.getAttribute('data-e2e')) || '';
+                const id = p.id || '';
+                const c = (typeof p.className === 'string' ? p.className : '').trim();
+                const r = p.getBoundingClientRect();
+                out.push({tag: p.tagName, e2e: e2, id: id, cls: c.slice(0, 120), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)});
+            }
+            return out;
+        };
+        const covered = (e) => {
+            const r = e.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) return null;
+            try {
+                const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                return !!(t && (t === e || e.contains(t) || t.contains(e)));
+            } catch (err) { return null; }
+        };
+        const inModal = (e) => {
+            const m = document.querySelector('[data-e2e="modal-video-container"]');
+            return !!(m && m.contains(e));
+        };
+        const ae = document.activeElement;
+        const active = ae ? {tag: ae.tagName, cls: (typeof ae.className === 'string' ? ae.className : '').slice(0, 160), contenteditable: (ae.getAttribute && ae.getAttribute('contenteditable')) || '', text: (ae.innerText || '').slice(0, 300)} : null;
+        const editors = [...document.querySelectorAll('[contenteditable="true"]')].map(e => Object.assign({cls: (typeof e.className === 'string' ? e.className : '').slice(0, 160), text: (e.innerText || '').slice(0, 300)}, rect(e)));
+        const inputs = [...document.querySelectorAll('[class*="comment-input"]')].map(e => Object.assign({cls: (typeof e.className === 'string' ? e.className : '').slice(0, 160), text: (e.innerText || '').slice(0, 500), covered: covered(e), inModal: inModal(e), chain: chain(e)}, rect(e)));
+        const hints = [];
+        document.querySelectorAll('div,span,p').forEach(e => {
+            if (e.children.length) return;
+            const t = (e.innerText || '').trim();
+            if (t && t.length < 120 && /回复\s*@|回复@/.test(t)) {
+                const r = e.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) hints.push(Object.assign({tag: e.tagName, cls: (typeof e.className === 'string' ? e.className : '').slice(0, 120), text: t.slice(0, 120)}, rect(e)));
+            }
+        });
+        const noticePanel = document.querySelector('[data-e2e="listDlgTest-container"]');
+        const imDialog = document.querySelector('[data-e2e="im-dialog"]');
+        return {
+            url: location.href,
+            bodyLen: document.body ? (document.body.innerText || '').length : 0,
+            modal: !!document.querySelector('[data-e2e="modal-video-container"]'),
+            note: !!document.querySelector('[data-e2e="note-detail"]'),
+            commentItems: document.querySelectorAll('[data-e2e="comment-item"]').length,
+            noticePanelOpen: !!(noticePanel && (noticePanel.offsetParent || noticePanel.getClientRects().length)),
+            imDialog: !!(imDialog && imDialog.getClientRects().length),
+            active: active,
+            editors: editors,
+            inputs: inputs,
+            hints: hints
+        };
+    }"""
+
+    def _reply_diag_open(self, kind: str = "post") -> str:
+        try:
+            root = os.path.join(_BASE, "logs", "reply_diag")
+            os.makedirs(root, exist_ok=True)
+            d = os.path.join(root, "%s_%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), kind, str(int(time.time() * 1000))[-4:]))
+            os.makedirs(d, exist_ok=True)
+            return d
+        except Exception:
+            return ""
+
+    def _reply_diag(self, diag_dir: str, label: str, extra: dict | None = None, shot: bool = False) -> None:
+        """落一步现场：页面状态文本 + 可选截图。任何异常都吞掉，不能拖垮回复本身。"""
+        if not diag_dir:
+            return
+        rec = {"label": label, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]}
+        try:
+            rec["state"] = self.page.evaluate(self._REPLY_DIAG_STATE_JS)
+        except Exception as e:
+            rec["state_error"] = "%s: %s" % (type(e).__name__, e)
+        if extra:
+            rec.update(extra)
+        try:
+            with open(os.path.join(diag_dir, "steps.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        if shot:
+            try:
+                self.page.screenshot(path=os.path.join(diag_dir, label + ".png"))
+            except Exception as e:
+                rec["shot_error"] = "%s: %s" % (type(e).__name__, e)
+        try:
+            st = rec.get("state") or {}
+            act = st.get("active") or {}
+            self._log("reply_diag[%s] url=%s modal=%s items=%s active=%s inputs=%d hints=%d 诊断目录=%s" % (
+                label, str(st.get("url") or "")[:80], st.get("modal"), st.get("commentItems"),
+                str(act.get("tag") or "?") + "/" + str(act.get("contenteditable") or "-"),
+                len(st.get("inputs") or []), len(st.get("hints") or []), diag_dir))
+        except Exception:
+            pass
+
+    def post_reply(self, modal_id: str, text: str, dry_run: bool = False, mention_name: str = "") -> dict:
+        """回复楼里最底下那条可见评论：先点它自己的“回复”，再在底部输入框输入正文并发布。
+
+        本地补丁(replydiag_20261231)：dry_run=True 只走到“输入框是否进入回复状态”为止，
+        不输入正文、不点发布；每一步状态与失败截图写到 logs/reply_diag/。正常调用流程不变。
+        本地补丁(mentionreply_20270102)：mention_name 非空时，在同一个楼中楼回复输入框里先键入 @昵称，
+        点选同名候选并确认真实提及节点，再输入剩余正文；发布仍走本方法原有的楼中楼回复链。
+        """
+        mid = str(modal_id or "").strip()
+        text = str(text or "").strip()
+        mention_name = str(mention_name or "").strip()
+        if not mid or (not mention_name and not text):
+            return {"ok": False, "error": "缺少作品编号或回复内容"}
+        diag_dir = self._reply_diag_open("dry" if dry_run else "post")
+        entry_diag = {"mid": mid, "text_len": len(text), "dry_run": bool(dry_run)}
+        if mention_name:
+            entry_diag["mention_name"] = mention_name
+        self._reply_diag(diag_dir, "00_entry", entry_diag)
+        self._open_video_page(mid)
+        self._reply_diag(diag_dir, "01_after_open_video_page")
+        self._open_note_comments()
+        self._reply_diag(diag_dir, "02_after_open_note_comments")
+        target = self.page.evaluate_handle(r"""() => {
+            const modal = document.querySelector('[data-e2e="modal-video-container"]');
+            if (!modal) return null;
+            const items = [...modal.querySelectorAll('[data-e2e="comment-item"]')];
+            const top = items.find(el => !el.parentElement.closest('[data-e2e="comment-item"]'));
+            if (!top) return null;
+            const floor = [top, ...items.filter(el => el !== top && top.contains(el))];
+            const vis = floor.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+            return vis.length ? vis[vis.length - 1] : null;
+        }""")
+        target_el = target.as_element()
+        if target_el is None:
+            self._reply_diag(diag_dir, "03_no_target", shot=True)
+            return {"ok": False, "error": "没找到楼里可见的评论"}
+        try:
+            target_text = target_el.evaluate("e => (e.innerText || '').slice(0, 500)")
+        except Exception as e:
+            target_text = "<读取失败: %s: %s>" % (type(e).__name__, e)
+        # 本地补丁(replyscroll_20270103)：按元素点击，让 Playwright 自己判断是否要滚动并确认按钮可点。
+        reply_handle = target_el.evaluate_handle(r"""(el) => {
+            const out = [];
+            for (const e of el.querySelectorAll('*')) {
+                const t = (e.innerText || '').trim();
+                if (t !== '回复') continue;
+                const r = e.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) continue;
+                const cs = getComputedStyle(e);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+                out.push({el: e, area: Math.round(r.width * r.height)});
+            }
+            out.sort((a, b) => a.area - b.area);
+            return out.length ? out[0].el : null;
+        }""")
+        reply_el = reply_handle.as_element()
+        if reply_el is None:
+            self._reply_diag(diag_dir, "03_no_reply_button", {"target_text": target_text}, shot=True)
+            return {"ok": False, "error": "最底下那条评论里没找到“回复”按钮"}
+        click_info = {"target_text": target_text, "click_method": "element_auto_scroll"}
+        self._reply_diag(diag_dir, "03_before_click", click_info)
+        try:
+            reply_el.click()
+        except Exception as e:
+            err = "%s: %s" % (type(e).__name__, e)
+            self._reply_diag(diag_dir, "03_failed_click", {"target_text": target_text, "error": err}, shot=True)
+            self._log("reply_diag: 点“回复”按钮失败 %s 诊断目录=%s" % (err, diag_dir))
+            return {"ok": False, "error": "点“回复”按钮失败：" + err}
+        self._reply_diag(diag_dir, "04_just_after_click", click_info)
+        # 本地补丁(replydiag_20261231)：把 900ms 等待切成 9 个小步，每步只读页面状态，变了就记一笔，好看出点击后页面什么时候变。
+        if diag_dir:
+            prev_fp = None
+            for _i in range(9):
+                self.page.wait_for_timeout(100)
+                try:
+                    st = self.page.evaluate(self._REPLY_DIAG_STATE_JS)
+                    act = st.get("active") or {}
+                    fp = (str(st.get("url") or "")[:80], bool(st.get("modal")), bool(st.get("note")),
+                          int(st.get("commentItems") or 0), bool(st.get("imDialog")),
+                          str(act.get("tag") or "") + "/" + str(act.get("contenteditable") or "-"),
+                          tuple((e.get("h") or 0, e.get("w") or 0, (e.get("text") or "")[:40]) for e in (st.get("editors") or [])),
+                          tuple((e.get("visible"), (e.get("text") or "")[:60]) for e in (st.get("inputs") or [])),
+                          len(st.get("hints") or []))
+                    if fp != prev_fp:
+                        prev_fp = fp
+                        rec = {"label": "04_poll_%dms" % ((_i + 1) * 100), "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], "state": st}
+                        try:
+                            with open(os.path.join(diag_dir, "steps.jsonl"), "a", encoding="utf-8") as f:
+                                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        except Exception:
+                            pass
+                        self._log("reply_diag[04_poll_%dms] url=%s modal=%s note=%s items=%s active=%s inputs=%d hints=%d" % (
+                            (_i + 1) * 100, str(st.get("url") or "")[:80], st.get("modal"), st.get("note"),
+                            st.get("commentItems"), str(act.get("tag") or "?") + "/" + str(act.get("contenteditable") or "-"),
+                            len(st.get("inputs") or []), len(st.get("hints") or [])))
+                except Exception as e:
+                    self._log("reply_diag[04_poll_%dms] 读取失败 %s: %s" % ((_i + 1) * 100, type(e).__name__, e))
+        else:
+            self.page.wait_for_timeout(900)
+        self._reply_diag(diag_dir, "05_after_wait_900ms")
+        rule, pick_info = self._pick_reply_input(mid)
+        self._reply_diag(diag_dir, "05b_after_pick_reply_input", {"pick": pick_info})
+        self._log("reply_diag[05b_after_pick_reply_input] ok=%s scope=%s inModal=%s reason=%s rect=%s 诊断目录=%s" % (
+            pick_info.get("ok"), pick_info.get("scope"), pick_info.get("inModal"),
+            str(pick_info.get("reason") or "")[:160], pick_info.get("rect"), diag_dir))
+        if rule is None:
+            self._reply_diag(diag_dir, "05c_failed_no_reply_input", {"pick": pick_info}, shot=True)
+            self._log("reply_diag: 失败=没找到当前作品详情里的评论输入框 诊断目录=%s reason=%s" % (
+                diag_dir, str(pick_info.get("reason") or "")[:160]))
+            return {"ok": False, "error": "没找到当前作品详情里的评论输入框", "diag_dir": diag_dir, "pick": pick_info}
+        try:
+            rule_count = rule.count()
+        except Exception as e:
+            rule_count = -1
+        rule_err = ""
+        try:
+            rule_text = (rule.inner_text(timeout=2000) or "")
+        except Exception as e:
+            rule_text = ""
+            rule_err = "%s: %s" % (type(e).__name__, e)
+        read_info = {"rule_count": rule_count, "rule_text": rule_text[:500], "rule_read_error": rule_err, "pick": pick_info}
+        self._reply_diag(diag_dir, "06_after_rule_text", read_info)
+        if "回复@" not in rule_text:
+            read_info["error"] = "点击回复后输入框没有进入回复状态"
+            self._reply_diag(diag_dir, "07_failed_not_reply_state", read_info, shot=True)
+            self._log("reply_diag: 失败=点击后没读到“回复@” 诊断目录=%s rule_count=%s rule_text=%r rule_err=%s" % (diag_dir, rule_count, rule_text[:100], rule_err))
+            return {"ok": False, "error": "点击回复后输入框没有进入回复状态"}
+        if dry_run:
+            self._reply_diag(diag_dir, "08_dry_ok_reply_state", {"rule_text": rule_text[:500], "pick": pick_info}, shot=True)
+            self._log("reply_diag: 干跑已进入回复状态（没打字、没发布）诊断目录=%s" % diag_dir)
+            return {"ok": True, "dry_run": True, "rule_text": rule_text[:200], "diag_dir": diag_dir, "pick": pick_info}
+        editor = rule.locator('[contenteditable="true"]').first
+        editor.wait_for(state="visible")
+        focused = self.page.evaluate("() => { const ae = document.activeElement; return !!(ae && ae.getAttribute && ae.getAttribute('contenteditable') === 'true'); }")
+        if not focused:
+            editor.click()
+        self._reply_diag(diag_dir, "08_before_type", {"reply_len": len(text)})
+        if not mention_name:
+            self.page.keyboard.type(text)
+        else:
+            # 本地补丁(mentionreply_20270102)：真实 @ 提及。先键入 @昵称 唤出候选；
+            # 只在本次已锁定（带 data-dy-reply-target="1"）的回复输入容器内点选文字严格等于昵称的可见候选。
+            typed_at = "@" + mention_name.lower()
+            self._reply_diag(diag_dir, "08_mention_type_prefix", {"typed": typed_at})
+            self.page.keyboard.type(typed_at)
+            at_panel = rule.locator('[class*="atBox-inner-container"]')
+            at_item = at_panel.get_by_text(mention_name, exact=True).filter(visible=True)
+            try:
+                at_item.first.wait_for(state="visible", timeout=6000)
+            except Exception:
+                self._reply_diag(diag_dir, "08_mention_no_candidate", {"mention_name": mention_name}, shot=True)
+                return {"ok": False, "error": "输入@%s后没在回复输入框里看到名字完全一致的@候选，未输入正文，也未发布" % mention_name}
+            try:
+                at_item.first.click(timeout=5000)
+            except Exception as e:
+                self._reply_diag(diag_dir, "08_mention_click_error", {"error": "%s: %s" % (type(e).__name__, e)}, shot=True)
+                return {"ok": False, "error": "点选@%s候选失败，未输入正文，也未发布" % mention_name}
+            # 点击后必须出现真实的提及节点，且文本就是 @昵称（页面上显示的写法）。
+            mention_word = editor.locator(".douyin_mention_word").filter(visible=True)
+            try:
+                mention_word.first.wait_for(state="visible", timeout=5000)
+            except Exception:
+                self._reply_diag(diag_dir, "08_mention_node_missing", {"mention_name": mention_name}, shot=True)
+                return {"ok": False, "error": "点选@%s候选后回复输入框里没有出现真实的@提及对象，未输入正文，也未发布" % mention_name}
+            try:
+                mention_count = mention_word.count()
+                mention_texts = [(mention_word.nth(i).inner_text(timeout=1000) or "").strip() for i in range(mention_count)]
+            except Exception as e:
+                self._reply_diag(diag_dir, "08_mention_node_read_error", {"error": "%s: %s" % (type(e).__name__, e)}, shot=True)
+                return {"ok": False, "error": "没能读到@%s的提及对象，未输入正文，也未发布" % mention_name}
+            want_mention_text = "@" + mention_name
+            if mention_count != 1 or mention_texts[0] != want_mention_text:
+                self._reply_diag(diag_dir, "08_mention_node_mismatch", {"mention_texts": mention_texts, "expected": want_mention_text}, shot=True)
+                return {"ok": False, "error": "选中的@提及对象不是“%s”，未输入正文，也未发布" % want_mention_text}
+            # 选完后候选面板应消失；若仍可见，则必须确认它已不再覆盖编辑框。
+            panel_gone = False
+            try:
+                rule.locator('[class*="atBox-inner-container"]').filter(visible=True).first.wait_for(state="hidden", timeout=3000)
+                panel_gone = True
+            except Exception:
+                panel_gone = False
+            if not panel_gone:
+                try:
+                    eb = editor.bounding_box()
+                    remaining = rule.locator('[class*="atBox-inner-container"]').filter(visible=True)
+                    covering = False
+                    for i in range(remaining.count()):
+                        pb = remaining.nth(i).bounding_box()
+                        if not pb or not eb:
+                            continue
+                        if (pb["x"] < eb["x"] + eb["width"] and pb["x"] + pb["width"] > eb["x"]
+                                and pb["y"] < eb["y"] + eb["height"] and pb["y"] + pb["height"] > eb["y"]):
+                            covering = True
+                            break
+                    if covering or not eb:
+                        self._reply_diag(diag_dir, "08_mention_panel_still_open", {"mention_name": mention_name}, shot=True)
+                        return {"ok": False, "error": "点选@%s后候选面板还没有关闭并仍遮住回复输入框，未输入正文，也未发布" % mention_name}
+                except Exception as e:
+                    self._reply_diag(diag_dir, "08_mention_panel_check_error", {"error": "%s: %s" % (type(e).__name__, e)}, shot=True)
+                    return {"ok": False, "error": "点选@%s后没法确认候选面板已关闭，未输入正文，也未发布" % mention_name}
+            self._reply_diag(diag_dir, "08_mention_selected", {"mention_text": mention_texts[0], "panel_gone": panel_gone})
+            # 确认选中后才输入剩余正文；真实提及自带尾随空格，这里不额外补空格。
+            self.page.keyboard.type(text)
+        try:
+            before_text = (editor.inner_text(timeout=2000) or "").strip()
+        except Exception:
+            before_text = ""
+        if not before_text:
+            self._reply_diag(diag_dir, "09_failed_no_text_before_post", {"before_text": before_text[:100]}, shot=True)
+            return {"ok": False, "error": "发布前没能确认回复输入框里有内容，未点击发布"}
+        if mention_name:
+            # 本地补丁(mentionreply_20270102)：发送前核对整段内容 = @昵称 + 空格 + 剩余正文（空正文时只有 @昵称）。
+            expected_text = ("@" + mention_name + " " + text).strip()
+            if before_text != expected_text:
+                self._reply_diag(diag_dir, "09_failed_mention_text_mismatch", {"before_text": before_text[:200], "expected_text": expected_text[:200]}, shot=True)
+                return {"ok": False, "error": "发布前发现回复输入框里的内容和预期的@提及加正文不一致，未点击发布"}
+        try:
+            rule.locator(".wchsYBpK").last.click()
+        except Exception as e:
+            self._reply_diag(diag_dir, "09_failed_click_post", {"error": str(e)}, shot=True)
+            return {"ok": False, "error": "点发布按钮失败：%s" % e}
+        cleared = False
+        for _ in range(20):
+            self.page.wait_for_timeout(250)
+            try:
+                if not (editor.inner_text(timeout=200) or "").strip():
+                    cleared = True
+                    break
+            except Exception:
+                continue
+        if not cleared:
+            self._reply_diag(diag_dir, "09_failed_not_cleared", {"reply_len": len(text)}, shot=True)
+            return {"ok": False, "error": "发布后回复输入框没有清空，无法确认回复已发出"}
+        self._reply_diag(diag_dir, "10_ok", {"reply_len": len(text)})
+        return {"ok": True}
+
+    # 本地补丁(replydiag_20261231)：现场诊断探针——打开通知点一次“回复”，只读输入框状态；不打字、不发布。
+    def reply_diag_probe(self, nid_str: str = "", modal_id: str = "") -> dict:
+        out = {"ok": False, "tag": "reply_diag"}
+        nid = str(nid_str or "").strip()
+        mid = str(modal_id or "").strip()
+        try:
+            if nid:
+                opened = self.notice_open(nid)
+                out["notice_open"] = {
+                    "ok": opened.get("ok"),
+                    "reason": opened.get("reason"),
+                    "url": str(opened.get("url") or "")[:160],
+                    "comment_open": opened.get("comment_open"),
+                    "row": str((opened.get("row") or {}).get("text") or "")[:80],
+                }
+                if not opened.get("ok"):
+                    out["error"] = "打开通知失败"
+                    return out
+            if not mid:
+                m = re.search(r"modal_id=(\d+)", self.page.url or "")
+                mid = m.group(1) if m else ""
+            out["modal_id"] = mid
+            if not mid:
+                out["error"] = "没有作品编号（url 里无 modal_id）"
+                return out
+            try:
+                floor = self.read_floor()
+                items = floor.get("items") or []
+                last_lines = []
+                if items:
+                    last_lines = [str(s)[:120] for s in ((items[-1] or {}).get("lines") or [])[:8]]
+                out["floor"] = {"ok": floor.get("ok"), "reason": floor.get("reason"), "n_items": len(items), "last_lines": last_lines}
+            except Exception as e:
+                out["floor_error"] = str(e)
+            res = self.post_reply(mid, "reply_diag_dry_run", dry_run=True)
+            out["result"] = res
+            out["diag_dir"] = res.get("diag_dir", "")
+            out["ok"] = bool(res.get("ok") and res.get("dry_run"))
+            out["error"] = res.get("error", "")
+            return out
+        except Exception as e:
+            out["error"] = "%s: %s" % (type(e).__name__, e)
+            return out
+        finally:
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            try:
+                self.close_detail()
+            except Exception:
+                pass
+
+    def reply_button_probe(self, modal_id: str = "", nid_str: str = "", draft: str = "探针草稿", tag: str = "probe") -> dict:
+        """只填草稿不发布的探针：点开一栋楼，点最底下那条评论自己的“回复”，看输入框变化，打草稿后清空。"""
+        import os as _os
+        out = {"ok": False, "tag": tag}
+        shot_dir = r"C:\Users\啊\Documents\deepseek-harness\工作区\(3)astrbot运维组\.research\comment_notice_listen_20261230"
+        editor = None
+        try:
+            if nid_str:
+                opened = self.notice_open(nid_str)
+                out["notice_open"] = opened
+                if not opened.get("ok"):
+                    return out
+            elif modal_id:
+                self.page.goto("https://www.douyin.com/?modal_id=%s&recommend=1" % modal_id, wait_until="domcontentloaded", timeout=60000)
+                self.page.wait_for_timeout(3500)
+                out["debug_after_goto"] = self.page.evaluate("() => ({url: location.href, modal: !!document.querySelector('[data-e2e=\"modal-video-container\"]'), items: document.querySelectorAll('[data-e2e=\"comment-item\"]').length, bodyLen: (document.body.innerText || '').length})")
+                try:
+                    n_items = self.page.evaluate("() => document.querySelectorAll('[data-e2e=\"comment-item\"]').length")
+                    if not n_items:
+                        icons = self.page.evaluate("""() => [...document.querySelectorAll('[data-e2e="feed-comment-icon"]')].map(e => { const r = e.getBoundingClientRect(); return {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), vis: r.width > 0 && r.height > 0 && r.x >= 0 && r.y >= 0 && r.x < innerWidth && r.y < innerHeight}; }).filter(o => o.vis)""")
+                        out["comment_icons"] = icons
+                        if icons:
+                            icons.sort(key=lambda o: -(o["w"] * o["h"]))
+                            ic = icons[0]
+                            self.page.mouse.click(ic["x"] + ic["w"] / 2.0, ic["y"] + ic["h"] / 2.0)
+                            self.page.wait_for_timeout(2500)
+                    out["debug_after_click_icon"] = self.page.evaluate("() => ({url: location.href, modal: !!document.querySelector('[data-e2e=\"modal-video-container\"]'), items: document.querySelectorAll('[data-e2e=\"comment-item\"]').length, bodyLen: (document.body.innerText || '').length})")
+                except Exception as e:
+                    out["debug_click_error"] = str(e)
+                try:
+                    self.page.screenshot(path=_os.path.join(shot_dir, "reply_probe_%s_after_goto.png" % tag))
+                except Exception:
+                    pass
+            out["url_before"] = (self.page.url or "")[:160]
+            target = self.page.evaluate_handle(r"""() => {
+                const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                if (!modal) return null;
+                const items = [...modal.querySelectorAll('[data-e2e="comment-item"]')];
+                const top = items.find(el => !el.parentElement.closest('[data-e2e="comment-item"]'));
+                if (!top) return null;
+                const floor = [top, ...items.filter(el => el !== top && top.contains(el))];
+                const vis = floor.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+                return vis.length ? vis[vis.length - 1] : null;
+            }""")
+            target_el = target.as_element()
+            if target_el is None:
+                out["error"] = "没找到楼里可见的评论"
+                return out
+            try:
+                top_handle = self.page.evaluate_handle(r"""() => {
+                    const modal = document.querySelector('[data-e2e="modal-video-container"]');
+                    if (!modal) return null;
+                    const items = [...modal.querySelectorAll('[data-e2e="comment-item"]')];
+                    return items.find(el => !el.parentElement.closest('[data-e2e="comment-item"]')) || null;
+                }""")
+                top_el = top_handle.as_element()
+                if top_el is not None:
+                    cnt = top_el.evaluate(r"""(top) => { const items = [...top.querySelectorAll('[data-e2e="comment-item"]')]; return items.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length; }""")
+                    out["floor_visible_count_before_expand"] = cnt
+                    if cnt <= 1:
+                        exp = top_el.evaluate_handle(r"""(top) => {
+                            for (const e of top.querySelectorAll('span,div')) {
+                                const t = (e.innerText || '').trim();
+                                if (!/^展开\s*\d+\s*条回复$/.test(t)) continue;
+                                const r = e.getBoundingClientRect();
+                                if (r.width < 2 || r.height < 2) continue;
+                                const cs = getComputedStyle(e);
+                                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+                                return e;
+                            }
+                            return null;
+                        }""")
+                        exp_el = exp.as_element()
+                        if exp_el is not None:
+                            box = exp_el.bounding_box()
+                            if box:
+                                out["expand_clicked"] = {"x": round(box["x"]), "y": round(box["y"]), "w": round(box["width"]), "h": round(box["height"])}
+                                self.page.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                                self.page.wait_for_timeout(1800)
+                                target = top_el.evaluate_handle(r"""(top) => { const items = [...top.querySelectorAll('[data-e2e="comment-item"]')]; const vis = items.filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }); return vis.length ? vis[vis.length - 1] : null; }""")
+                                target_el = target.as_element()
+                                if target_el is None:
+                                    out["error"] = "展开回复后没找到楼里可见的评论"
+                                    return out
+            except Exception as e:
+                out["expand_error"] = str(e)
+            out["target_text"] = target_el.evaluate("e => (e.innerText || '').slice(0, 300)")
+            cands = target_el.evaluate(r"""(el) => {
+                const out = [];
+                for (const e of el.querySelectorAll('*')) {
+                    const t = (e.innerText || '').trim();
+                    if (t !== '回复') continue;
+                    const r = e.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) continue;
+                    const cs = getComputedStyle(e);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+                    out.push({tag: e.tagName, cls: (typeof e.className === 'string' ? e.className : '').slice(0, 120), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), area: Math.round(r.width * r.height), childCount: e.children.length});
+                }
+                out.sort((a, b) => a.area - b.area);
+                return out;
+            }""")
+            out["reply_candidates"] = cands
+            if not cands:
+                out["error"] = "最底下那条评论里没找到“回复”按钮"
+                return out
+            c = cands[0]
+            out["clicked"] = c
+            self.page.mouse.click(c["x"] + c["w"] / 2.0, c["y"] + c["h"] / 2.0)
+            self.page.wait_for_timeout(900)
+            out["url_after_click"] = (self.page.url or "")[:160]
+            state_js = r"""() => {
+                const ae = document.activeElement;
+                const info = ae ? {tag: ae.tagName, cls: (typeof ae.className === 'string' ? ae.className : '').slice(0, 120), contenteditable: ae.getAttribute('contenteditable'), text: (ae.innerText || '').slice(0, 200), placeholder: ae.getAttribute('data-placeholder') || ae.getAttribute('placeholder') || ''} : null;
+                const eds = [...document.querySelectorAll('[contenteditable="true"]')].map(e => { const r = e.getBoundingClientRect(); return {cls: (typeof e.className === 'string' ? e.className : '').slice(0, 120), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), text: (e.innerText || '').slice(0, 200), visible: r.width > 0 && r.height > 0}; });
+                const inputs = [...document.querySelectorAll('[class*="comment-input"]')].map(e => { const r = e.getBoundingClientRect(); return {cls: (typeof e.className === 'string' ? e.className : '').slice(0, 120), x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height), text: (e.innerText || '').slice(0, 200), visible: r.width > 0 && r.height > 0}; });
+                const hints = [];
+                document.querySelectorAll('div,span,p').forEach(e => { if (e.children.length) return; const t = (e.innerText || '').trim(); if (t && t.length < 80 && /回复\s*@|回复@|回复\s*Q/.test(t)) { const r = e.getBoundingClientRect(); if (r.width > 0 && r.height > 0) hints.push({tag: e.tagName, cls: (typeof e.className === 'string' ? e.className : '').slice(0, 100), text: t, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)}); } });
+                return {url: location.href, active: info, editors: eds, inputs: inputs, hints: hints};
+            }"""
+            out["after_click"] = self.page.evaluate(state_js)
+            try:
+                self.page.screenshot(path=_os.path.join(shot_dir, "reply_probe_%s_after_click.png" % tag))
+                out["screenshot_after_click"] = "saved"
+            except Exception as e:
+                out["screenshot_error"] = str(e)
+            ed_handle = self.page.evaluate_handle(r"""() => {
+                const ae = document.activeElement;
+                if (ae && ae.getAttribute && ae.getAttribute('contenteditable') === 'true') return ae;
+                const eds = [...document.querySelectorAll('[contenteditable="true"]')].filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+                eds.sort((a, b) => { const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect(); return ra.width * ra.height - rb.width * rb.height; });
+                return eds.length ? eds[0] : null;
+            }""")
+            editor = ed_handle.as_element()
+            if editor is None:
+                out["error"] = "点击回复后没找到可编辑的输入框"
+                return out
+            out["editor_before"] = editor.evaluate("e => (e.innerText || '')")
+            focused = self.page.evaluate("() => { const ae = document.activeElement; return !!(ae && ae.getAttribute && ae.getAttribute('contenteditable') === 'true'); }")
+            if not focused:
+                box = editor.bounding_box()
+                if box:
+                    self.page.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                    self.page.wait_for_timeout(300)
+            self.page.keyboard.type(draft)
+            self.page.wait_for_timeout(600)
+            out["editor_after_type"] = editor.evaluate("e => (e.innerText || '')")
+            out["after_type"] = self.page.evaluate(state_js)
+            try:
+                self.page.screenshot(path=_os.path.join(shot_dir, "reply_probe_%s_after_type.png" % tag))
+                out["screenshot_after_type"] = "saved"
+            except Exception as e:
+                out["screenshot_error2"] = str(e)
+            self.page.keyboard.press("Control+A")
+            self.page.keyboard.press("Backspace")
+            self.page.wait_for_timeout(400)
+            out["editor_after_clear"] = editor.evaluate("e => (e.innerText || '')")
+            if (out["editor_after_clear"] or "").strip():
+                self.page.keyboard.press("Delete")
+                self.page.wait_for_timeout(300)
+                out["editor_after_clear2"] = editor.evaluate("e => (e.innerText || '')")
+            out["ok"] = not (out.get("editor_after_clear") or "").strip() and not (out.get("editor_after_clear2") or "").strip()
+            return out
+        except Exception as e:
+            out["error"] = "%s: %s" % (type(e).__name__, e)
+            return out
+        finally:
+            try:
+                if editor is not None:
+                    txt = editor.evaluate("e => (e.innerText || '')")
+                    if (txt or "").strip():
+                        editor.click()
+                        self.page.keyboard.press("Control+A")
+                        self.page.keyboard.press("Backspace")
+                        self.page.wait_for_timeout(300)
+            except Exception:
+                pass
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            try:
+                self.close_detail()
+            except Exception:
+                pass
 
     def _close_extra_pages(self) -> None:
         """把主页面之外多出来的标签全关掉（比如点出来一直挂着的作者主页）。"""
@@ -1625,33 +3000,30 @@ class DouyinBridge:
         有 modal_id 就按 id 直开，没有才回退到按标题找推荐流里的卡片。
         """
         mid = str(modal_id or "")
-        target_card = None
-        self._log("share: 开始 title=%r mid=%r" % ((title or "")[:30], mid))
-
-        if mid:
-            # 照「抖音AI陪看」那条路：选中就按 id 直开作品页，
-            # 不在推荐流里回头找——回头找永远对不上，还会闪。
-            self._open_video_page(mid, require_bar=True)
-            self._log_pages("打开详情页后")
-        else:
-            # 没 id 就明说，不再回推荐流按标题找卡片——那一步就是点歪的根源
-            raise RuntimeError("这条没拿到作品 id，不按标题瞎点，跳过")
+        touched = False
         try:
-            self.page.locator("text=我知道了").first.click(timeout=2500)
-            self.page.wait_for_timeout(600)
-        except Exception:
-            pass
+            if mid:
+                # 照「抖音AI陪看」那条路：选中就按 id 直开作品页，
+                # 不在推荐流里回头找——回头找永远对不上，还会闪。
+                touched = True
+                self._open_video_page(mid, require_bar=True)
+                self._log_pages("打开详情页后")
+            else:
+                # 没 id 就明说，不再回推荐流按标题找卡片——那一步就是点歪的根源
+                raise RuntimeError("这条没拿到作品 id，不按标题瞎点，跳过")
+            try:
+                self.page.locator("text=我知道了").first.click(timeout=2500)
+                self.page.wait_for_timeout(600)
+            except Exception:
+                pass
 
-        self._settle_dm(target)   # 先把私信面板装好（保持开着），避免转发中途弹出来
+            self._settle_dm(target)   # 先把私信面板装好（保持开着），避免转发中途弹出来
 
-        self._log("share: 弹窗已打开 url=%s%s" % (
-            (self.page.url or "")[:90], "" if mid else "（走的是按标题找卡片）"))
+            self._log("share: 弹窗已打开 url=%s%s" % (
+                (self.page.url or "")[:90], "" if mid else "（走的是按标题找卡片）"))
 
-        # 校验：不是这条就别转
-        _author = (target_card.get("author") or "").strip() if target_card else ""
-
-        # 记录弹窗实际内容，用于回报
-        info = self.page.evaluate(r"""() => {
+            # 记录弹窗实际内容，用于回报
+            info = self.page.evaluate(r"""() => {
             const lines = document.body.innerText.split('\n').map(s => s.trim()).filter(Boolean);
             const author = (lines.find(s => s.startsWith('@')) || '').slice(0, 40);
             let desc = '';
@@ -1660,68 +3032,66 @@ class DouyinBridge:
             }
             return {author: author, desc: desc.slice(0, 80)};
         }""")
-        self._modal_info = info
-        self._log("share: 作者校验 %s（弹窗里读到 @%s）" % (
-            "跳过（没拿到作者名）" if not _author else "通过 " + _author, (info.get("author") or "").lstrip("@")[:20]))
+            self._modal_info = info
 
-        # 1.5 顺手点赞：先把焦点从输入框挪开，再按 z
-        liked = False
-        if not like:
-            self._log("share: 这次不点赞（开关关闭或额度用完）")
-        elif self._digg_liked():
-            self._log("share: 这条已经点过赞了，不再按 z（避免取消）")
-        else:
-            try:
-                focus = self.page.evaluate(r"""() => {
+            # 1.5 顺手点赞：先把焦点从输入框挪开，再按 z
+            liked = False
+            if not like:
+                self._log("share: 这次不点赞（开关关闭或额度用完）")
+            elif self._digg_liked():
+                self._log("share: 这条已经点过赞了，不再按 z（避免取消）")
+            else:
+                try:
+                    focus = self.page.evaluate(r"""() => {
                     const a = document.activeElement;
                     const info = a ? (a.tagName + '|' + (a.getAttribute('placeholder') || '') + '|' + (a.type || '')) : '';
                     if (a && a.blur) a.blur();
                     return info;
                 }""")
-                self._log("share: 点赞前焦点=%s" % (focus or "无"))
-                self.page.wait_for_timeout(300)
-                # 点一下播放器把焦点落到页面上（输入框被 blur 后仍可能残留）
-                self.page.mouse.click(520, 450)
-                self.page.wait_for_timeout(300)
-                self.page.keyboard.press("z")
-                self.page.wait_for_timeout(900)
-                liked = True
-                self._log("share: 按 z 点赞")
-            except Exception as e:
-                self._log("share: 点赞失败: %s" % e)
+                    self._log("share: 点赞前焦点=%s" % (focus or "无"))
+                    self.page.wait_for_timeout(300)
+                    # 点一下播放器把焦点落到页面上（输入框被 blur 后仍可能残留）
+                    self.page.mouse.click(520, 450)
+                    self.page.wait_for_timeout(300)
+                    self.page.keyboard.press("z")
+                    self.page.wait_for_timeout(900)
+                    liked = True
+                    self._log("share: 按 z 点赞")
+                except Exception as e:
+                    self._log("share: 点赞失败: %s" % e)
 
-        # 2. 打开分享面板：data-e2e 定位 + 唯一匹配，不用固定坐标
-        if not self._open_share_panel():
+            # 2. 打开分享面板：data-e2e 定位 + 唯一匹配，不用固定坐标
+            if not self._open_share_panel():
+                try:
+                    self.page.keyboard.press("Escape")
+                    self.page.wait_for_timeout(800)
+                except Exception:
+                    pass
+                raise RuntimeError("分享面板没打开")
+            self._log_pages("分享面板打开后")
+
+            # 3. 找联系人那一行，点它行内的发送按钮；唯一匹配才点
+            clicked = False
             try:
-                self.page.keyboard.press("Escape")
-                self.page.wait_for_timeout(800)
-            except Exception:
-                pass
-            raise RuntimeError("分享面板没打开")
-        self._log_pages("分享面板打开后")
-
-        # 3. 找联系人那一行，点它行内的发送按钮；唯一匹配才点
-        clicked = False
-        try:
-            row = self.page.locator(
-                '[data-e2e="share-friend-item"], [data-e2e="share-panel-friend"], [data-e2e="share-user-item"]'
-            ).filter(has_text=target)
-            if row.count() == 1:
-                send = row.locator('[data-e2e="share-friend-send"], [data-e2e="share-group-send"]')
-                if send.count() == 1:
-                    send.first.click()
-                    clicked = True
-                    self._log("share: 点中「%s」的发送按钮（data-e2e，唯一匹配）" % target)
+                row = self.page.locator(
+                    '[data-e2e="share-friend-item"], [data-e2e="share-panel-friend"], [data-e2e="share-user-item"]'
+                ).filter(has_text=target)
+                if row.count() == 1:
+                    send = row.locator('[data-e2e="share-friend-send"], [data-e2e="share-group-send"]')
+                    if send.count() == 1:
+                        send.first.click()
+                        clicked = True
+                        self._log("share: 点中「%s」的发送按钮（data-e2e，唯一匹配）" % target)
+                    else:
+                        self._log("share: 「%s」那行里发送按钮匹配到 %d 个，不点" % (target, send.count()))
                 else:
-                    self._log("share: 「%s」那行里发送按钮匹配到 %d 个，不点" % (target, send.count()))
-            else:
-                self._log("share: 「%s」匹配到 %d 行，不点" % (target, row.count()))
-        except Exception as e:
-            self._log("share: data-e2e 找好友出错 %s" % e)
+                    self._log("share: 「%s」匹配到 %d 行，不点" % (target, row.count()))
+            except Exception as e:
+                self._log("share: data-e2e 找好友出错 %s" % e)
 
-        if not clicked:
-            self._dump_share_panel("before-fallback")
-            row = self.page.evaluate(r"""(target) => {
+            if not clicked:
+                self._dump_share_panel("before-fallback")
+                row = self.page.evaluate(r"""(target) => {
             const rows = [];
             document.querySelectorAll('div').forEach(el => {
                 const t = (el.innerText || '').trim();
@@ -1737,17 +3107,17 @@ class DouyinBridge:
             return {x: hit.x + hit.w - 30, y: hit.y + hit.h / 2, text: hit.text};
             }""", target)
 
-            if not row:
-                self._dump_share_panel("fallback-miss")
-                raise RuntimeError("分享列表里没有「%s」，不点" % target)
+                if not row:
+                    self._dump_share_panel("fallback-miss")
+                    raise RuntimeError("分享列表里没有「%s」，不点" % target)
 
-            self._log("share: 走文本兜底，点「%s」这一行" % target)
-            self.page.mouse.click(row["x"], row["y"])
-            self.page.wait_for_timeout(2500)
+                self._log("share: 走文本兜底，点「%s」这一行" % target)
+                self.page.mouse.click(row["x"], row["y"])
+                self.page.wait_for_timeout(2500)
 
-        # 三态判定，照人家的 not-sent / unknown 来
-        body = self.page.evaluate("() => document.body.innerText")
-        row_still = self.page.evaluate(r"""(t) => {
+            # 三态判定，照人家的 not-sent / unknown 来
+            body = self.page.evaluate("() => document.body.innerText")
+            row_still = self.page.evaluate(r"""(t) => {
             const rows = Array.from(document.querySelectorAll('div')).filter(el => {
                 const x = (el.innerText || '').trim();
                 const r = el.getBoundingClientRect();
@@ -1755,32 +3125,39 @@ class DouyinBridge:
             });
             return rows.length > 0;
         }""", target)
-        if ("分享成功" in body) or ("捎句话" in body):
-            sent = True
-        elif row_still:
-            sent = False        # 那一行还在、也没成功提示：确定没发出去
-        else:
-            sent = None         # 面板状态看不清：算未知，别重试
-        self._log("share: 点给「%s」→ %s（点赞 %s）" % (
-            target, {True: "成功", False: "没发出去(not-sent)", None: "状态未知"}[sent],
-            "是" if liked else "否"))
-        if sent is not True:
-            self._dump_share_panel("result-%s" % ("not-sent" if sent is False else "unknown"))
-        # 转发结束了再收尾：把点出来一直挂着的多余标签（比如作者主页）关掉
-        self._close_extra_pages()
-        if sent is True:
-            self._click_close_detail()
-        return {"ok": sent is True, "sent": sent, "target": target, "row": target, "liked": liked,
-                "wanted": (target_card or {}).get("title") or title or mid,
-                "modal_id": mid,
-                "shared_author": (self._modal_info or {}).get("author", ""),
-                "shared_desc": ""}
+            if ("分享成功" in body) or ("捎句话" in body):
+                sent = True
+            elif row_still:
+                sent = False        # 那一行还在、也没成功提示：确定没发出去
+            else:
+                sent = None         # 面板状态看不清：算未知，别重试
+            self._log("share: 点给「%s」→ %s（点赞 %s）" % (
+                target, {True: "成功", False: "没发出去(not-sent)", None: "状态未知"}[sent],
+                "是" if liked else "否"))
+            if sent is not True:
+                self._dump_share_panel("result-%s" % ("not-sent" if sent is False else "unknown"))
+            return {"ok": sent is True, "sent": sent, "target": target, "row": target, "liked": liked,
+                    "wanted": title or mid,
+                    "modal_id": mid,
+                    "shared_author": (self._modal_info or {}).get("author", ""),
+                    "shared_desc": ""}
+
+        finally:
+            if touched:
+                try:
+                    self.back_to_feed()
+                except Exception:
+                    pass
+                try:
+                    self._close_extra_pages()
+                except Exception:
+                    pass
 
     # ---------- 私信 ----------
 
     def open_message_panel(self) -> bool:
         """点右上角消息图标打开浮层；已在则直接返回。"""
-        if self._is_busy() and not getattr(self, "_force_dm", False):
+        if self._is_busy() and not getattr(self, "_force_dm", False) and not self._dm_allowed_while_lease():
             log("忙（刷视频/转发中），先不开私信面板")
             return False
         if self._panel_open():
@@ -2173,7 +3550,7 @@ class DouyinBridge:
             return {"error": str(e)[:120]}
     def dm_watch_install(self, name: str) -> bool:
         """打开会话并注入页面内监听器（捕捉每条新消息，不受虚拟列表限制）。"""
-        if self._is_busy() and not getattr(self, "_force_dm", False):
+        if self._is_busy() and not getattr(self, "_force_dm", False) and not self._dm_allowed_while_lease():
             return False
         try:
             if "douyin.com" not in (self.page.url or ""):
@@ -2233,7 +3610,7 @@ class DouyinBridge:
 
     def dm_events(self, name: str) -> list[dict]:
         """取走页面内监听到的新消息（取完即清空）。"""
-        if self._is_busy():
+        if self._is_busy() and not self._dm_allowed_while_lease():
             return []
         try:
             if not self.page.evaluate("() => !!window.__dy_watch_installed"):
@@ -2384,14 +3761,6 @@ class DouyinBridge:
             log("图片发送面板已消失，等待落盘")
             self.page.wait_for_timeout(1500)
             self._close_popups()
-            # 用会话预览确认真的进去了
-            try:
-                latest = self.dm_latest(target)
-                if "[图片]" in str(latest.get("text", "")):
-                    return True
-                log("发图后预览不是图片:", str(latest.get("text", ""))[:30])
-            except Exception:
-                pass
             return True
         except Exception as e:
             log("发图片失败:", e)

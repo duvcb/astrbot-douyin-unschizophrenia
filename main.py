@@ -31,6 +31,25 @@ from astrbot.core.star.star_tools import StarTools
 import importlib.util as _ilu_s
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# 本地补丁(bridge_proto_20270102)：/health 协议版本握手。
+# 新版桥在 /health 返回 api_version；缺少该字段的旧桥没有整轮占用牌接口，
+# 不能只看 HTTP 200 就当可用。高于当前要求视为兼容（给未来留余地）。
+_BRIDGE_API_VERSION = 2
+_BRIDGE_HEALTH_SERVICE = "douyin-bridge"
+
+
+def _bridge_health_compatible(data, required=None) -> bool:
+    """桥 /health 是否兼容：ok 必须严格为 True，api_version 必须是不带 bool 的整数且 >= 要求。"""
+    if required is None:
+        required = _BRIDGE_API_VERSION
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return False
+    ver = data.get("api_version")
+    if isinstance(ver, bool) or not isinstance(ver, int):
+        return False
+    return ver >= required
+
+
 _sp_s = os.path.join(_HERE, "douyin_control_shared.py")
 _spec_s = _ilu_s.spec_from_file_location("douyin_control_shared_main", _sp_s)
 _mod_s = _ilu_s.module_from_spec(_spec_s)
@@ -90,16 +109,68 @@ try:
 except Exception as _e3:
     logger.warning("[douyin] 历史清理子模块加载失败：%s", _e3)
 
+# 本地补丁(profiles_20270101)：评论区路人用户画像子模块（互动回合、画像生成、只读面板数据）。
+_CP_MODULE = None
+try:
+    import importlib.util as _ilu_cp
+
+    _cp_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comment_profiles.py")
+    if os.path.isfile(_cp_path):
+        _spec_cp = _ilu_cp.spec_from_file_location("douyin_comment_profiles_main", _cp_path)
+        _m_cp = _ilu_cp.module_from_spec(_spec_cp)
+        _spec_cp.loader.exec_module(_m_cp)
+        _CP_MODULE = _m_cp
+        logger.info("[douyin] 评论区用户画像子模块已加载")
+except Exception as _e_cp:
+    logger.warning("[douyin] 评论区用户画像子模块加载失败：%s", _e_cp)
+
+# 本地补丁(video_notes_20270101)：视频备注子模块（备注持久化、作品输入解析、标题作者补全）。
+_VN_MODULE = None
+try:
+    import importlib.util as _ilu_vn
+
+    _vn_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_notes.py")
+    if os.path.isfile(_vn_path):
+        _spec_vn = _ilu_vn.spec_from_file_location("douyin_video_notes_main", _vn_path)
+        _m_vn = _ilu_vn.module_from_spec(_spec_vn)
+        _spec_vn.loader.exec_module(_m_vn)
+        _VN_MODULE = _m_vn
+        logger.info("[douyin] 视频备注子模块已加载")
+except Exception as _e_vn:
+    logger.warning("[douyin] 视频备注子模块加载失败：%s", _e_vn)
+
+# 本地补丁(comment_history_20270102)：发言记录子模块（只记发送成功的评论/回复/@主人）。
+_CH_MODULE = None
+try:
+    import importlib.util as _ilu_ch
+
+    _ch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "comment_history.py")
+    if os.path.isfile(_ch_path):
+        _spec_ch = _ilu_ch.spec_from_file_location("douyin_comment_history_main", _ch_path)
+        _m_ch = _ilu_ch.module_from_spec(_spec_ch)
+        _spec_ch.loader.exec_module(_m_ch)
+        _CH_MODULE = _m_ch
+        logger.info("[douyin] 发言记录子模块已加载")
+except Exception as _e_ch:
+    logger.warning("[douyin] 发言记录子模块加载失败：%s", _e_ch)
+
 _VV_MT = {"mtime": 0.0}
 
 # 本地补丁(pluginname_20261206)：插件名按安装目录名取，不写死——
 # 注册名、StarTools 数据目录、配置文件都跟着它走；打包版目录是
 # astrbot_douyin_unschizophrenia，本地开发是 astrbot_plugin_douyin_control。
 PLUGIN_NAME = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 DEFAULTS = {
     "comment_share_enabled": True,
+    "comment_reply_enabled": True,
+    "comment_poll_interval": 60,
+    "comment_daily_max": 20,
+    "comment_gate_provider_id": "",
+    "comment_profile_provider_id": "",
+    "comment_bot_nickname": "",
+    "comment_owner_sec_uid": "",
     "daily_max_videos": 20,
     "daily_sessions": 10,
     "session_gap_minutes": 60,
@@ -125,8 +196,8 @@ DEFAULTS = {
     "auto_browse_enabled": False,
     "shared_context_enabled": True,
     "shared_qq_umo": "",
-    "vision_primary_model": "opencode_go/deepseek-v4.1-flash",
-    "vision_fallback_model": "opencode_go/glm-5.3-flash",
+    "vision_primary_model": "",
+    "vision_fallback_model": "",
     "view_mode": "look",
     "cleanup_enabled": True,
     "cleanup_run_at": "04:30",
@@ -179,16 +250,146 @@ def _parse_hhmm(text: str) -> int | None:
         return None
 
 
+# 本地补丁(comment_logging_20270102)：评论区发送成功日志的字段值只转义换行，保证一条日志一行。
+def _comment_log_text(value) -> str:
+    return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
+# 本地补丁(bridge_proto_20270102)：安全替换旧桥用的纯解析/判定助手，全部可离线测试。
+def _parse_listening_pids(text, port, host="127.0.0.1"):
+    """从 netstat -ano 文本里挑出正在监听目标端口/地址的 PID；非 LISTENING、PID 0 一律忽略。"""
+    pids = []
+    target_port = int(port)
+    target_host = str(host or "127.0.0.1").strip().strip("[]").lower()
+    if target_host == "localhost":
+        wanted = {"127.0.0.1", "::1", "0.0.0.0", "::", "*"}
+    else:
+        wanted = {target_host, "0.0.0.0", "::", "*"}
+    for raw in str(text or "").splitlines():
+        parts = raw.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP":
+            continue
+        local, state, pid_text = parts[1], parts[3].upper(), parts[4]
+        if state != "LISTENING" or not pid_text.isdigit():
+            continue
+        pid = int(pid_text)
+        if pid <= 0:
+            continue
+        if local.startswith("["):
+            end = local.rfind("]")
+            if end < 0 or local[end + 1:end + 2] != ":":
+                continue
+            lhost, ptext = local[1:end], local[end + 2:]
+        else:
+            lhost, sep, ptext = local.rpartition(":")
+            if not sep:
+                continue
+        if not ptext.isdigit() or int(ptext) != target_port:
+            continue
+        if lhost.lower() not in wanted:
+            continue
+        if pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def _is_python_interpreter_token(token) -> bool:
+    """命令行首个可执行文件名是否是 Python 解释器（python/pythonw/python3.x 等）。"""
+    base = os.path.basename(str(token or "").strip().strip('"').strip("'")).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if not base.startswith("python"):
+        return False
+    rest = base[6:]
+    if rest in ("", "w", "3", "3w"):
+        return True
+    if rest.startswith("3."):
+        tail = rest[2:]
+        if tail.endswith("w"):
+            tail = tail[:-1]
+        return bool(tail) and all(part.isdigit() for part in tail.split("."))
+    return False
+
+
+def _norm_windows_path(value) -> str:
+    """规范化 Windows 路径：绝对化、解析目录联接/符号链接、统一分隔符、去引号、忽略大小写。"""
+    import ntpath
+
+    text = str(value or "").strip().strip('"').strip("'")
+    path = ntpath.normpath(ntpath.abspath(text))
+    # 本地补丁(bridge_proto_20270102)：AstrBot 的 venv 路径可能经目录联接，
+    # 实际子进程命令行报的是目标路径；按最终物理路径比较，避免认不出自己的桥。
+    try:
+        path = ntpath.realpath(path)
+    except Exception:
+        pass
+    return ntpath.normcase(path)
+
+
+def _bridge_cmdline_matches(cmdline, expected_script) -> bool:
+    """命令行是否确实是“Python 解释器执行 expected_script（绝对路径）”。不确定一律 False。"""
+    import ntpath
+    import shlex
+
+    try:
+        tokens = shlex.split(str(cmdline or ""), posix=False)
+    except ValueError:
+        return False
+    tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in tokens]
+    if len(tokens) < 2 or not _is_python_interpreter_token(tokens[0]):
+        return False
+    script = tokens[1]
+    if not ntpath.isabs(script):
+        return False
+    try:
+        return _norm_windows_path(script) == _norm_windows_path(expected_script)
+    except Exception:
+        return False
+
+
+# 旧桥清理后的等待参数（纯内存常量，不新增用户配置）。
+_BRIDGE_RECOVER_WAIT_ATTEMPTS = 20
+_BRIDGE_RECOVER_WAIT_SECONDS = 0.5
+
+
 @register(PLUGIN_NAME, "local", "抖音自主行为控制：上限、白名单、时段", VERSION, "")
 class DouyinControl(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.context = context
+        # 本地补丁(visionfollow_20270102)：让私信适配器也能按当前主对话模型看视频。
+        if _ADAPTER_MODULE is not None:
+            try:
+                _ADAPTER_MODULE.set_runtime_context(context)
+            except Exception as e:
+                logger.warning("[douyin] 共享主对话视觉上下文失败：%s", type(e).__name__)
         self.config = config if isinstance(config, dict) else {}
         self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         os.makedirs(self.data_dir, exist_ok=True)
         self._ledger_path = os.path.join(self.data_dir, "ledger.json")
         self._sched_task = None
+        # 本地补丁(bridgediag_20270102)：桥诊断只读的内存状态，不新增配置或持久化文件。
+        self._pw_install_state = "idle"
+        self._pw_install_error = ""
+        self._bridge_last_launch_at = 0.0
+        self._bridge_last_launch_error = ""
+        # 本地补丁(profiles_20270101)：评论区路人画像存储 + 后台总结任务表。
+        self._comment_profiles_store = (
+            _CP_MODULE.CommentProfileStore(self.data_dir) if _CP_MODULE is not None else None
+        )
+        # 本地补丁(video_notes_20270101)：视频备注存储（独立文件，不影响画像数据）。
+        self._video_notes_store = (
+            _VN_MODULE.VideoNoteStore(self.data_dir) if _VN_MODULE is not None else None
+        )
+        # 本地补丁(comment_history_20270102)：发言记录存储（独立文件，只由成功发送路径写入）。
+        self._comment_history_store = (
+            _CH_MODULE.CommentHistoryStore(self.data_dir) if _CH_MODULE is not None else None
+        )
+        self._comment_profile_tasks = {}
+        try:
+            self._register_comment_profile_apis()
+        except Exception as e:
+            logger.warning("[douyin] 注册抖音信息管理接口失败：%s", e)
         # 本地补丁(chatquiet_20261217)：最近一次真实 QQ 用户发言时间（epoch 秒）。
         self._last_user_chat_ts = 0.0
         self._last_chat_defer_log_ts = 0.0
@@ -197,6 +398,360 @@ class DouyinControl(Star):
         # 本地补丁(dycleanup_20261204)：每天清理抖音材料 / 图片路径的子模块
         self._cleanup = _CL_MODULE.DouyinCleanup(self) if _CL_MODULE is not None else None
         logger.info("[douyin] 控制插件已加载，账本：%s", self._ledger_path)
+
+    # ---------------- 评论区用户画像（本地补丁 profiles_20270101） ----------------
+
+    def _register_comment_profile_apis(self):
+        """给面板注册数据接口（走 AstrBotPluginPage 桥接；方法名保留兼容旧测试）。"""
+        prefix = f"/{PLUGIN_NAME}"
+        if _CP_MODULE is not None:
+            self.context.register_web_api(
+                f"{prefix}/comment_profiles",
+                self._api_comment_profiles_list,
+                ["GET"],
+                "评论区用户画像列表（只读）",
+            )
+        # 本地补丁(video_notes_20270101)：视频备注接口（解析、保存、删除、列表）。
+        if _VN_MODULE is not None:
+            self.context.register_web_api(
+                f"{prefix}/video_notes",
+                self._api_video_notes_list,
+                ["GET"],
+                "视频备注列表",
+            )
+            self.context.register_web_api(
+                f"{prefix}/video_notes_resolve",
+                self._api_video_notes_resolve,
+                ["POST"],
+                "解析抖音作品链接或编号",
+            )
+            self.context.register_web_api(
+                f"{prefix}/video_notes_save",
+                self._api_video_notes_save,
+                ["POST"],
+                "保存视频备注",
+            )
+            self.context.register_web_api(
+                f"{prefix}/video_notes_delete",
+                self._api_video_notes_delete,
+                ["POST"],
+                "删除视频备注",
+            )
+        # 本地补丁(comment_history_20270102)：发言记录接口（只读列表 + 删除；不提供面板新增）。
+        _ch_reg = globals().get("_CH_MODULE")
+        if _ch_reg is not None:
+            self.context.register_web_api(
+                f"{prefix}/comment_history",
+                self._api_comment_history_list,
+                ["GET"],
+                "发言记录列表（只读）",
+            )
+            self.context.register_web_api(
+                f"{prefix}/comment_history_delete",
+                self._api_comment_history_delete,
+                ["POST"],
+                "删除一条发言记录",
+            )
+
+    async def _api_comment_profiles_list(self):
+        from quart import jsonify
+
+        store = getattr(self, "_comment_profiles_store", None)
+        users = store.list_users() if store is not None else []
+        return jsonify({"status": "success", "users": users})
+
+    # ---------------- 视频备注接口（本地补丁 video_notes_20270101） ----------------
+
+    def _video_notes_ready(self):
+        _vn = globals().get("_VN_MODULE")
+        store = getattr(self, "_video_notes_store", None)
+        if _vn is None or store is None:
+            return None, None
+        return _vn, store
+
+    @staticmethod
+    def _video_notes_error(message: str):
+        from quart import jsonify
+
+        return jsonify({"status": "error", "message": message})
+
+    async def _api_video_notes_list(self):
+        from quart import jsonify
+
+        _vn, store = self._video_notes_ready()
+        if _vn is None or store is None:
+            return self._video_notes_error("视频备注功能不可用")
+        try:
+            return jsonify({"status": "success", "notes": store.list_notes()})
+        except Exception as e:
+            logger.warning("[douyin] 读取视频备注列表失败：%s", type(e).__name__)
+            return self._video_notes_error("读取视频备注失败，请稍后重试")
+
+    async def _api_video_notes_resolve(self):
+        from quart import request, jsonify
+
+        _vn, store = self._video_notes_ready()
+        if _vn is None or store is None:
+            return self._video_notes_error("视频备注功能不可用")
+        try:
+            body = await request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return self._video_notes_error("请求内容格式不正确")
+            parsed = _vn.parse_video_input(body.get("input"))
+            kind = str(parsed.get("kind") or "")
+            video_id = str(parsed.get("video_id") or "")
+            if kind == "short":
+                video_id = str(
+                    await self._video_note_resolve_short(str(parsed.get("url") or "")) or ""
+                )
+                if not video_id:
+                    return self._video_notes_error(
+                        "短链接解析失败，请稍后重试，或换用完整作品链接/作品编号"
+                    )
+            if not video_id:
+                return self._video_notes_error("没认出抖音作品链接或作品编号")
+            entry = store.get_note(video_id)
+            return jsonify(
+                {
+                    "status": "success",
+                    "video_id": video_id,
+                    "exists": bool(entry),
+                    "note": entry,
+                }
+            )
+        except _vn.VideoNoteError as e:
+            return self._video_notes_error(str(e))
+        except Exception as e:
+            logger.warning("[douyin] 解析视频备注作品失败：%s", type(e).__name__)
+            return self._video_notes_error("解析作品失败，请稍后重试")
+
+    async def _api_video_notes_save(self):
+        from quart import request, jsonify
+
+        _vn, store = self._video_notes_ready()
+        if _vn is None or store is None:
+            return self._video_notes_error("视频备注功能不可用")
+        try:
+            body = await request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return self._video_notes_error("请求内容格式不正确")
+            # 先落盘备注；标题/作者只是随后尽力补全，失败不影响保存结果。
+            entry = store.save_note(body.get("video_id"), body.get("note"))
+        except _vn.VideoNoteError as e:
+            return self._video_notes_error(str(e))
+        except Exception as e:
+            logger.warning("[douyin] 保存视频备注失败：%s", type(e).__name__)
+            return self._video_notes_error("保存视频备注失败，请稍后重试")
+        video_id = str(entry.get("video_id") or "")
+        title, author = "", ""
+        try:
+            title, author = await self._video_note_fetch_meta(video_id)
+        except Exception as e:
+            logger.info("[douyin] 补全视频备注标题作者失败：%s", type(e).__name__)
+        if title or author:
+            try:
+                entry = store.update_meta(video_id, title, author) or entry
+            except Exception as e:
+                logger.warning("[douyin] 更新视频备注标题作者失败：%s", type(e).__name__)
+        return jsonify({"status": "success", "note": entry})
+
+    async def _api_video_notes_delete(self):
+        from quart import request, jsonify
+
+        _vn, store = self._video_notes_ready()
+        if _vn is None or store is None:
+            return self._video_notes_error("视频备注功能不可用")
+        try:
+            body = await request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return self._video_notes_error("请求内容格式不正确")
+            deleted = bool(store.delete_note(body.get("video_id")))
+            return jsonify({"status": "success", "deleted": deleted})
+        except _vn.VideoNoteError as e:
+            return self._video_notes_error(str(e))
+        except Exception as e:
+            logger.warning("[douyin] 删除视频备注失败：%s", type(e).__name__)
+            return self._video_notes_error("删除视频备注失败，请稍后重试")
+
+    # ---------------- 发言记录接口（本地补丁 comment_history_20270102） ----------------
+
+    async def _api_comment_history_list(self):
+        from quart import jsonify
+
+        _ch = globals().get("_CH_MODULE")
+        store = getattr(self, "_comment_history_store", None)
+        if _ch is None or store is None:
+            return jsonify({"status": "error", "message": "发言记录功能不可用"})
+        try:
+            return jsonify({"status": "success", "records": store.list_records()})
+        except Exception as e:
+            logger.warning("[douyin] 读取发言记录失败：%s", type(e).__name__)
+            return jsonify({"status": "error", "message": "读取发言记录失败，请稍后重试"})
+
+    async def _api_comment_history_delete(self):
+        from quart import request, jsonify
+
+        _ch = globals().get("_CH_MODULE")
+        store = getattr(self, "_comment_history_store", None)
+        if _ch is None or store is None:
+            return jsonify({"status": "error", "message": "发言记录功能不可用"})
+        try:
+            body = await request.get_json(silent=True)
+            if not isinstance(body, dict):
+                return jsonify({"status": "error", "message": "请求内容格式不正确"})
+            deleted = bool(store.delete_record(body.get("id")))
+            return jsonify({"status": "success", "deleted": deleted})
+        except Exception as e:
+            err_cls = getattr(_ch, "CommentHistoryError", None)
+            if err_cls is not None and isinstance(e, err_cls):
+                return jsonify({"status": "error", "message": str(e)})
+            logger.warning("[douyin] 删除发言记录失败：%s", type(e).__name__)
+            return jsonify({"status": "error", "message": "删除发言记录失败，请稍后重试"})
+
+    def _record_comment_history(
+        self,
+        kind,
+        video_title,
+        text,
+        video_id="",
+        target_name="",
+        target_text="",
+        mention_name="",
+        ts=None,
+    ) -> bool:
+        """记录一条实际发送成功的发言；任何失败只警告类型，不影响发送结果或回复状态。"""
+        _ch = globals().get("_CH_MODULE")
+        store = getattr(self, "_comment_history_store", None)
+        if _ch is None or store is None:
+            return False
+        try:
+            store.record(
+                kind,
+                video_title,
+                text,
+                video_id=video_id,
+                target_name=target_name,
+                target_text=target_text,
+                mention_name=mention_name,
+                now=ts,
+            )
+            return True
+        except Exception as e:
+            logger.warning("[douyin] 记录发言历史失败：%s", type(e).__name__)
+            return False
+
+    # 本地补丁(comment_history_query_20270102)：聊天查询的发言正文排版，与面板 formatHistoryMessage 一致。
+    @staticmethod
+    def _format_comment_history_record(record) -> str:
+        """只读排版一条发言：保留完整正文，仅按面板规则补空值占位。"""
+
+        def text_of(value):
+            return "" if value is None else str(value)
+
+        raw_text = text_of(record.get("text"))
+        kind = record.get("kind")
+        if kind == "reply":
+            target_name = text_of(record.get("target_name"))
+            if not target_name.strip():
+                target_name = "对方"
+            target_text = text_of(record.get("target_text"))
+            if not target_text.strip():
+                target_text = "（没取到原评论）"
+            return "回复 @" + target_name + "：" + target_text + "\n我：" + raw_text
+        if kind == "mention":
+            mention_name = text_of(record.get("mention_name"))
+            if not mention_name.strip():
+                mention_name = "主人"
+            if not raw_text.strip():
+                return "@" + mention_name
+            return "@" + mention_name + " " + raw_text
+        return raw_text
+
+    async def _video_note_resolve_short(self, url):
+        """单次跟随短链跳转取作品编号；不弹页面、不抢浏览任务，失败回退桥接解析。"""
+        import asyncio
+
+        _vn = globals().get("_VN_MODULE")
+        if _vn is None:
+            return ""
+        raw_url = str(url or "").strip()
+        if not raw_url:
+            return ""
+        video_id = ""
+        # 优先用插件自带的解析器（只做 HTTP 跳转），总超时约 10 秒。
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.append(here)
+            from dycore.douyin import DouyinExtractor
+
+            async def _follow():
+                ex = DouyinExtractor(timeout=8)
+                return await ex.resolve_short_url(raw_url)
+
+            try:
+                final_url = await asyncio.wait_for(_follow(), timeout=10.0)
+                video_id = str(_vn.extract_id_from_url(str(final_url or "")) or "")
+            except asyncio.TimeoutError:
+                logger.info("[douyin] 视频备注短链接解析超时")
+                video_id = ""
+            except Exception as e:
+                logger.info("[douyin] 视频备注短链接解析失败：%s", type(e).__name__)
+                video_id = ""
+        except Exception as e:
+            logger.info("[douyin] 视频备注短链接解析器不可用：%s", type(e).__name__)
+            video_id = ""
+        if video_id:
+            return video_id
+        # 自带解析器拿不到时，回退现有桥接接口，仍只取一次。
+        try:
+            path = "/resolve_link?url=" + urllib.parse.quote(raw_url, safe="")
+            data = await self._bridge_get(path, timeout=15)
+            if isinstance(data, dict):
+                mid = str(data.get("modal_id") or "").strip()
+                if mid.isdigit() and 15 <= len(mid) <= 25:
+                    return mid
+                got = str(_vn.extract_id_from_url(str(data.get("url") or "")) or "")
+                if got.isdigit() and 15 <= len(got) <= 25:
+                    return got
+        except Exception as e:
+            logger.info("[douyin] 视频备注短链接桥接解析失败：%s", type(e).__name__)
+        return ""
+
+    async def _video_note_fetch_meta(self, video_id):
+        """尽力补全备注的标题/作者；任何失败只记简短类型并返回空，不抛给保存接口。"""
+        import asyncio
+
+        vid = str(video_id or "").strip()
+        if not (vid.isdigit() and 15 <= len(vid) <= 25):
+            return "", ""
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.append(here)
+            from dycore.douyin import DouyinExtractor
+
+            async def _parse():
+                ex = DouyinExtractor(timeout=4.0)
+                return await ex.parse("https://www.douyin.com/video/" + vid)
+
+            try:
+                result = await asyncio.wait_for(_parse(), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.info("[douyin] 补全视频备注标题作者超时")
+                return "", ""
+            except Exception as e:
+                logger.info("[douyin] 补全视频备注标题作者失败：%s", type(e).__name__)
+                return "", ""
+            if not result:
+                logger.info("[douyin] 补全视频备注标题作者为空")
+                return "", ""
+            title = str(getattr(result, "title", None) or "").strip()
+            author = str(getattr(result, "author", None) or "").strip()
+            return title, author
+        except Exception as e:
+            logger.info("[douyin] 补全视频备注标题作者失败：%s", type(e).__name__)
+            return "", ""
 
     # ---------------- 后台任务 ----------------
 
@@ -235,45 +790,97 @@ class DouyinControl(Star):
         # 平台补建挪到 on_astrbot_loaded：那时 AstrBot 已经把平台加载完，
         # 检查 platform_insts 才准。放在这里会抢跑，导致同一个平台被创建两次。
 
-    async def _ensure_platform(self):
-        """平台初始化可能早于插件加载，导致 douyin 实例没被创建；这里补建一次。"""
+    def _make_platform_entry(self, platforms):
+        """本地补丁(platformauto_20270102)：按适配器默认模板生成一份新的平台配置。"""
+        used = {str(x.get("id") or "") for x in platforms if isinstance(x, dict)}
+        pid = "douyin"
+        n = 2
+        while pid in used:
+            pid = "douyin_%d" % n
+            n += 1
+        entry = {}
+        tmpl = getattr(_ADAPTER_MODULE, "DEFAULT_CONFIG", None)
+        if isinstance(tmpl, dict):
+            entry.update(tmpl)
+        entry.update({"id": pid, "type": "douyin", "enable": True})
+        return entry
+
+    async def _ensure_platform(self) -> bool:
+        """确保抖音私信平台已接入；没有配置时自动新增并启用（不改已有条目）。
+
+        本地补丁(platformauto_20270102)：适配器只注册类型，新装不会自动有实例。
+        只在 AstrBot 配置对象上追加标准默认条目并保存，再交给核心加载；已有
+        同类型条目（包括用户主动禁用的）保持原样，已加载的实例不重复创建。
+        """
         pm = getattr(self.context, "platform_manager", None)
         if pm is None:
-            return
+            return False
         for inst in getattr(pm, "platform_insts", []):
             try:
                 if inst.meta().name == "douyin":
-                    return
+                    return True
             except Exception:
                 continue
-        cfg_path = os.path.join(
-            os.path.dirname(os.path.dirname(self.data_dir)), "cmd_config.json"
-        )
-        try:
-            with open(cfg_path, encoding="utf-8-sig") as f:
-                conf = json.load(f)
-        except Exception as e:
-            logger.warning("[douyin] 读平台配置失败：%s", e)
-            return
-        entry = None
-        for x in conf.get("platform", []):
-            if x.get("type") == "douyin":
-                entry = x
-                break
-        if not entry:
-            logger.warning("[douyin] 配置里没有 douyin 平台条目")
-            return
-        await pm.load_platform(entry)
-        try:
-            for inst in getattr(pm, "platform_insts", []):
+        if _ADAPTER_MODULE is None:
+            logger.warning("[douyin] 平台适配器未加载，无法自动接入抖音私信")
+            return False
+        cfg = getattr(pm, "astrbot_config", None)
+        platforms = cfg.get("platform") if isinstance(cfg, dict) else None
+        if not isinstance(platforms, list):
+            logger.warning("[douyin] 读不到 AstrBot 平台配置列表，无法自动接入抖音私信")
+            return False
+        entries = [
+            x for x in platforms if isinstance(x, dict) and x.get("type") == "douyin"
+        ]
+        entry = next((x for x in entries if x.get("enable")), entries[0] if entries else None)
+        created = False
+        if entry is None:
+            entry = self._make_platform_entry(platforms)
+            platforms.append(entry)
+            try:
+                save = getattr(cfg, "save_config", None)
+                if not callable(save):
+                    raise RuntimeError("配置对象不支持保存")
+                save()
+            except Exception as e:
                 try:
-                    if inst.meta().name == "douyin" and not getattr(inst, "_birth", None):
-                        inst._birth = "backfill"
+                    platforms.remove(entry)
                 except Exception:
-                    continue
+                    pass
+                logger.warning("[douyin] 自动新增抖音私信平台配置失败：%s", e)
+                return False
+            created = True
+            logger.info("[douyin] 已自动新增抖音私信平台配置（id=%s）", entry.get("id"))
+        elif not entry.get("enable"):
+            logger.info("[douyin] 抖音私信平台配置已存在但被禁用，不自动启用")
+            return False
+        try:
+            await pm.load_platform(entry)
+        except Exception as e:
+            logger.warning("[douyin] 加载抖音私信平台失败：%s", e)
+            return False
+        found = None
+        for inst in getattr(pm, "platform_insts", []):
+            try:
+                if inst.meta().name == "douyin":
+                    found = inst
+                    break
+            except Exception:
+                continue
+        if found is None:
+            logger.warning("[douyin] 抖音平台配置已存在，但实例没有启动；请检查适配器注册和平台配置")
+            return False
+        try:
+            if not getattr(found, "_birth", None):
+                found._birth = "auto_created" if created else "backfill"
         except Exception:
             pass
-        logger.info("[douyin] 平台实例已补建（已标记来源=backfill）")
+        logger.info(
+            "[douyin] 平台实例已启动（id=%s，来源=%s）",
+            entry.get("id"),
+            "auto_created" if created else "backfill",
+        )
+        return True
 
     async def _supervise(self):
         """盯着调度任务，死了就重启（插件加载后任务可能静默退出）。"""
@@ -286,33 +893,44 @@ class DouyinControl(Star):
                 if s is None or s.done():
                     logger.warning("[douyin] 调度任务已停止，正在重启")
                     self._sched_task = asyncio.create_task(self._schedule_loop())
+                c = getattr(self, "_comment_task", None)
+                if c is None or c.done():
+                    self._comment_task = asyncio.create_task(self._comment_notice_loop())
             except Exception as e:
                 logger.warning("[douyin] 守护任务出错：%s", e)
-            # 内置桥守护：/health 不通且过了冷却就拉起 bridgepkg 版。
-            # 判据分两档——端口没人(10061 拒绝)是死透，一次就拉；
-            # 只有超时(桥单线程，刷视频/抓图文时会卡几秒)才当假警报，
-            # 连续两次（间隔≥60 秒）才动手。(fastrefuse_20261205)
+            # 内置桥守护：/health 探测失败且过了冷却才考虑拉起 bridgepkg 版。
+            # 只有 refused（端口没人/10061 拒绝）才拉，超时等 down 不拉；
+            # down 只记一条 warning，ok 不做事。(A-23 refused_only)
+            # 本地补丁(bridge_proto_20270102)：只有明确 incompatible（/health 缺协议版本
+            # 或版本过旧）才进入受控恢复；refused/down/ok 的原逻辑保持不变。
             try:
-                if (
-                    self.cfg_bool("bridge_autostart")
-                    and time.time() - getattr(self, "_bridge_spawn_ts", 0) > 120
-                ):
+                now = time.time()
+                autostart = self.cfg_bool("bridge_autostart")
+                if autostart and now - getattr(self, "_bridge_spawn_ts", 0) > 120:
                     kind = await self._bridge_fail_kind()
-                    if kind != "ok":
-                        last_fail = getattr(self, "_bridge_fail_ts", 0)
-                        now = time.time()
-                        if kind == "refused" or (last_fail and now - last_fail <= 90):
-                            self._bridge_fail_ts = 0
-                            self._bridge_spawn_ts = now
+                    if kind == "refused":
+                        self._bridge_spawn_ts = now
+                        logger.warning("[douyin] 桥端口无服务，拉起内置桥…")
+                        await self._spawn_bundled_bridge()
+                    elif kind == "incompatible":
+                        # 先记冷却再尝试：终止失败/端口仍在/拉起失败都不会每轮重复杀。
+                        self._bridge_spawn_ts = now
+                        ok = await self._recover_incompatible_bridge()
+                        if not ok:
                             logger.warning(
-                                "[douyin] 桥%s，拉起内置桥…",
-                                "端口无服务" if kind == "refused" else "连续两次不在线",
+                                "[douyin] 旧桥接口不兼容且未能自动替换；请手动重启桥到新版（120 秒内不再重试）"
                             )
-                            await self._spawn_bundled_bridge()
-                        else:
-                            self._bridge_fail_ts = now
-                    else:
-                        self._bridge_fail_ts = 0
+                    elif kind != "ok":
+                        logger.warning("[douyin] 桥探测失败（%s），不拉起内置桥", kind)
+                elif not autostart and now - getattr(self, "_bridge_proto_notice_ts", 0) > 120:
+                    # 关闭自动拉起：只探测并提示旧桥不兼容，绝不拉起或结束任何进程。
+                    self._bridge_proto_notice_ts = now
+                    kind = await self._bridge_fail_kind()
+                    if kind == "incompatible":
+                        logger.warning(
+                            "[douyin] 桥接口不兼容（旧桥缺整轮占用牌接口，私信、评论、看视频不可用），"
+                            "但 bridge_autostart 已关闭；不会结束或拉起任何进程，请手动重启桥到新版"
+                        )
             except Exception as e:
                 logger.warning("[douyin] 桥守护出错：%s", e)
 
@@ -515,7 +1133,7 @@ class DouyinControl(Star):
 
     def can_share(self, manual: bool = False) -> tuple[bool, str]:
         """额度门卫。本地补丁(sharetgt_20261203)：share_targets 退役，
-        名单校验并给 douyin_user_id（面板⑧ 你的抖音号）——填了它就是填了转发给谁。"""
+        名单校验并给 douyin_user_id（面板④ 你的抖音号）——填了它就是填了转发给谁。"""
         limit = self.cfg_int("daily_max_shares")
         if limit <= 0 and not manual:
             return False, "每天最多分享几条=0，主动分享已关闭"
@@ -525,7 +1143,7 @@ class DouyinControl(Star):
             return False, f"今日已分享 {ledger['share']['count']}/{limit} 条，达上限"
 
         if not str(self.cfg("douyin_user_id") or "").strip():
-            return False, "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）"
+            return False, "没有设置你的抖音号（面板④ 平台｜你的抖音号）"
 
         return True, "ok"
 
@@ -605,13 +1223,29 @@ class DouyinControl(Star):
         try:
             data = await self._bridge_get("/health", timeout=3)
         except Exception:
-            return "桥当前登录态：查询失败（桥连不上、忙或异常）"
+            hint = await self._bridge_problem_text(timeout=3)
+            return "桥当前登录态：查询失败。" + (hint or "桥连不上、忙或异常")
+        # 本地补丁(bridge_proto_20270102)：旧桥即使回 logged_in=true，也不能只说“已登录”，
+        # 必须明确提示接口不兼容与处理方向；兼容的新桥保持原文案。
+        if isinstance(data, dict) and data.get("ok") is True and not _bridge_health_compatible(data):
+            if data.get("logged_in") is True:
+                state = "已登录"
+            elif data.get("logged_in") is False:
+                state = "未登录"
+            else:
+                state = "登录态未知"
+            return (
+                f"桥当前登录态：{state}；但桥版本过旧/接口不兼容，私信、评论、看视频暂不可用。"
+                "新版会自动核对并替换由本插件拉起的旧桥；若已关闭自动拉起、或使用外部/自定义桥，"
+                "请手动重启桥到新版。"
+            )
         if isinstance(data, dict) and data.get("ok") is True:
             if data.get("logged_in") is True:
                 return "桥当前登录态：已登录"
             if data.get("logged_in") is False:
                 return "桥当前登录态：未登录"
-        return "桥当前登录态：查询失败（桥连不上、忙或异常）"
+        hint = await self._bridge_problem_text(timeout=3)
+        return "桥当前登录态：查询失败。" + (hint or "桥连不上、忙或异常")
 
     def status_text(self) -> str:
         ledger = self.load_ledger()
@@ -645,7 +1279,8 @@ class DouyinControl(Star):
             lines.append(f"会话预览：{data.get('preview','')}")
             lines.append(f"最新一条：{latest[:40]}")
         except Exception as e:
-            lines.append(f"读取失败：{e}")
+            hint = await self._bridge_problem_text()
+            lines.append(f"读取失败：{e}" + (f"\n{hint}" if hint else ""))
         yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(PermissionType.ADMIN)
@@ -662,7 +1297,8 @@ class DouyinControl(Star):
         try:
             done_now = await self._browse_session(manual=True)
         except Exception as e:
-            yield event.plain_result(f"刷失败了：{e}")
+            hint = await self._bridge_problem_text()
+            yield event.plain_result(f"刷失败了：{e}" + (f"\n{hint}" if hint else ""))
             return
         ledger = self.load_ledger()
         # 本地补丁(roundreport_20261205)：连轮数一起报——以前只有条数，看不出跑了几轮，
@@ -684,6 +1320,34 @@ class DouyinControl(Star):
         text = self.status_text()
         login_line = await self._current_login_text()
         yield event.plain_result(text + "\n" + login_line)
+
+    @filter.permission_type(PermissionType.ADMIN)
+    @filter.command("抖音发言查询")
+    async def cmd_comment_history_query(self, event: AstrMessageEvent):
+        """管理员只读查询最近抖音发言，在原会话回一条纯文字汇总（最多 10 条）。"""
+        # 本地补丁(comment_history_query_20270102)：不写入、不外发；失败只记异常类型。
+        try:
+            store = getattr(self, "_comment_history_store", None)
+            list_records = getattr(store, "list_records", None)
+            if not callable(list_records):
+                raise TypeError("comment history store unavailable")
+            shown = list_records()[:10]
+            if not shown:
+                reply = "还没有抖音发言记录。"
+            else:
+                lines = [f"最近 {len(shown)} 条抖音发言（最新在前）："]
+                for idx, record in enumerate(shown, start=1):
+                    raw_title = record.get("video_title")
+                    raw_title = "" if raw_title is None else str(raw_title)
+                    title = f"《{raw_title}》" if raw_title.strip() else "（没取到视频标题）"
+                    sent_at = datetime.fromtimestamp(record.get("ts")).strftime("%Y-%m-%d %H:%M:%S")
+                    message = self._format_comment_history_record(record)
+                    lines.append(f"{idx}. {sent_at}｜{title}\n{message}")
+                reply = "\n\n".join(lines)
+        except Exception as e:
+            logger.warning("[douyin] 查询发言记录失败：%s", type(e).__name__)
+            reply = "读取抖音发言记录失败，请稍后再试。"
+        yield event.plain_result(reply)
 
     # ---------------- 标题 → modal_id ----------------
 
@@ -817,14 +1481,26 @@ class DouyinControl(Star):
         return env
 
     async def _bridge_fail_kind(self) -> str:
-        """探测桥：ok / refused(端口没人=10061，死透) / down(超时等，可能假死)。"""
+        """探测桥：ok / refused(端口没人=10061，死透) / down(超时等，可能假死) / incompatible(接口不兼容)。
+
+        本地补丁(bridge_proto_20270102)：HTTP 200 不再直接当 ok；/health 必须是 JSON 对象，
+        且 ok=True、api_version 为 >= 要求的不带 bool 整数。缺版本/旧版本/坏 JSON 归为
+        incompatible；断连、超时、拒绝等网络异常的 refused/down 判定保持原样。
+        """
         import anyio
         import urllib.error
         import urllib.request
 
         def call():
             with urllib.request.urlopen(self._bridge_url() + "/health", timeout=3) as r:
-                return "ok"
+                raw = r.read()
+            try:
+                import json as _json
+
+                data = _json.loads(raw.decode("utf-8"))
+            except Exception:
+                return "incompatible"
+            return "ok" if _bridge_health_compatible(data) else "incompatible"
 
         try:
             return await anyio.to_thread.run_sync(call)
@@ -835,6 +1511,313 @@ class DouyinControl(Star):
             return "down"
         except Exception:
             return "down"
+
+    # 本地补丁(bridgediag_20270102)：只在桥不可用时做三项精简诊断，不新增后台任务或配置。
+    def _bridge_recent_error(self) -> tuple[str, str]:
+        """从本次启动后更新过的 spawn.log / service.log 里取最后一条含错误关键字的原文。"""
+        base = self._bridge_workdir()
+        logs = [
+            os.path.join(base, "logs", "spawn.log"),
+            os.path.join(base, "logs", "service.log"),
+        ]
+        last_launch = float(getattr(self, "_bridge_last_launch_at", 0.0) or 0.0)
+        choices = []
+        for path in logs:
+            try:
+                st = os.stat(path)
+                # 新拉起后的日志才用于本次诊断，避免把很久以前的旧报错当现在的原因。
+                if last_launch and st.st_mtime + 1.0 < last_launch:
+                    continue
+                with open(path, "rb") as f:
+                    try:
+                        f.seek(max(0, st.st_size - 8192))
+                    except Exception:
+                        pass
+                    text = f.read().decode("utf-8", errors="replace")
+                choices.append((st.st_mtime, path, text))
+            except Exception:
+                continue
+        choices.sort(key=lambda x: x[0], reverse=True)
+        keys = (
+            "traceback", "exception", "error", "failed", "失败", "错误",
+            "denied", "拒绝访问", "no such", "not found", "cannot", "无法",
+            "timed out", "timeout", "超时", "占用", "already in use",
+        )
+        for _mtime, path, text in choices:
+            for line in reversed(text.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if any(k in low for k in keys):
+                    return line[:240], path
+        return "", logs[0]
+
+    async def _bridge_problem_text(self, timeout: int = 3) -> str:
+        """把桥不可用的真实原因说清：他程序占端口 / 浏览器安装状态 / 启动报错。"""
+        try:
+            kind = await self._bridge_fail_kind()
+        except Exception:
+            kind = "down"
+        if kind == "ok":
+            return ""
+        port = self._bridge_port()
+        base = self._bridge_workdir()
+        logs_dir = os.path.join(base, "logs")
+        if kind == "incompatible":
+            try:
+                data = await self._bridge_get("/health", timeout=timeout)
+            except Exception:
+                data = None
+            own_shape = isinstance(data, dict) and (
+                data.get("service") == "douyin-bridge"
+                or "logged_in" in data
+            )
+            if own_shape:
+                return (
+                    "检测到旧版或不兼容的抖音桥。新版会在后台自动替换由本插件拉起的旧桥；"
+                    "如果仍未恢复，请手动重启桥。"
+                )
+            return (
+                f"端口 {port} 上有别的程序在回应，不是本插件的抖音桥。"
+                "请关掉占用该端口的程序，或给桥换一个端口。"
+            )
+        if kind == "refused":
+            marker = os.path.join(base, ".pw_ok")
+            if not os.path.isfile(marker):
+                task = getattr(self, "_pw_install_task", None)
+                if getattr(self, "_pw_install_state", "idle") == "running" or (
+                    task is not None and not task.done()
+                ):
+                    return "桥还没起来：浏览器正在首次安装，装好后会自动启动，请稍等。"
+                if getattr(self, "_pw_install_state", "idle") == "failed":
+                    why = str(getattr(self, "_pw_install_error", "") or "未知错误")
+                    return f"桥还没起来：浏览器安装失败（{why}），后台稍后会自动重试。"
+                return "桥还没起来：浏览器还没装好，后台会开始安装，可能要几分钟，请稍等。"
+            launch_error = str(getattr(self, "_bridge_last_launch_error", "") or "").strip()
+            if launch_error:
+                return (
+                    f"桥没有运行：启动程序失败（{launch_error}）。"
+                    f"\n完整日志：{os.path.join(logs_dir, 'spawn.log')}"
+                )
+            excerpt, path = self._bridge_recent_error()
+            if excerpt:
+                return f"桥没有运行。最近一次启动报错：{excerpt}\n完整日志：{path}"
+            return (
+                "桥没有运行，可能还没启动完或启动后很快退出。"
+                f"可查看日志：{os.path.join(logs_dir, 'spawn.log')}"
+            )
+        excerpt, path = self._bridge_recent_error()
+        if excerpt:
+            return f"桥端口有回应但不正常（超时或异常），不是“还在下载浏览器”。最近错误：{excerpt}\n完整日志：{path}"
+        return (
+            "桥端口有回应但不正常（超时或异常），不是“还在下载浏览器”。"
+            f"可稍后重试并查看：{os.path.join(logs_dir, 'spawn.log')}"
+        )
+
+    # ---------------- 本地补丁(bridge_proto_20270102)：安全替换自有旧桥 ----------------
+
+    def _bridge_netstat_text(self) -> str:
+        """读取本机 TCP 监听列表（Windows netstat -ano）；失败返回空串，调用方据此放弃。"""
+        import subprocess
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            r = subprocess.run(
+                ["netstat", "-ano"],
+                capture_output=True,
+                timeout=10,
+                creationflags=flags,
+            )
+        except Exception:
+            return ""
+        if getattr(r, "returncode", None) != 0:
+            return ""
+        raw = getattr(r, "stdout", b"") or b""
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw).decode("utf-8", errors="replace")
+        return str(raw)
+
+    def _bridge_process_cmdline(self, pid: int) -> str:
+        """用 PowerShell/CIM 读指定 PID 的命令行；PowerShell 输出 UTF-8 的 Base64，避开中文路径编码坑。
+
+        读不到/超时/返回非零一律返回空串；调用方不得在没有命令行的情况下结束进程。
+        """
+        import base64
+        import subprocess
+
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return ""
+        ps = (
+            "$s=(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine;"
+            "if ($null -ne $s -and $s -ne '') {"
+            "[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }" % pid
+        )
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                timeout=10,
+                creationflags=flags,
+            )
+        except Exception:
+            return ""
+        if getattr(r, "returncode", None) != 0:
+            return ""
+        raw = getattr(r, "stdout", b"") or b""
+        try:
+            b64 = bytes(raw).decode("ascii", errors="ignore").strip()
+            if not b64:
+                return ""
+            return base64.b64decode(b64).decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    def _bridge_kill_tree(self, pid: int) -> bool:
+        """受控结束已确认的单个旧桥进程树（taskkill /PID <pid> /T /F），不按进程名泛杀。"""
+        import subprocess
+
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            r = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=15,
+                creationflags=flags,
+            )
+        except Exception as e:
+            logger.warning("[douyin] 结束旧桥进程失败（PID=%s）：%s", pid, type(e).__name__)
+            return False
+        if getattr(r, "returncode", None) != 0:
+            raw = getattr(r, "stderr", b"") or getattr(r, "stdout", b"") or b""
+            try:
+                text = bytes(raw).decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+            except Exception:
+                text = ""
+            logger.warning(
+                "[douyin] taskkill 未成功（PID=%s，退出码 %s）：%s",
+                pid,
+                getattr(r, "returncode", None),
+                text[:200],
+            )
+            return False
+        return True
+
+    async def _wait_bridge_port_gone(self) -> bool:
+        """等待原端口不再响应（只接受 refused）；超时仍 down/incompatible/ok 都算未释放。"""
+        import asyncio
+
+        attempts = max(1, int(_BRIDGE_RECOVER_WAIT_ATTEMPTS))
+        for i in range(attempts):
+            try:
+                kind = await self._bridge_fail_kind()
+            except Exception:
+                kind = "down"
+            if kind == "refused":
+                return True
+            if i + 1 < attempts:
+                await asyncio.sleep(_BRIDGE_RECOVER_WAIT_SECONDS)
+        return False
+
+    async def _recover_incompatible_bridge(self) -> bool:
+        """安全替换接口不兼容的旧桥：仅 Windows、仅本插件 _HERE/bridgepkg/service.py 的进程。
+
+        任何不确定（netstat/命令行读取失败、PID 不唯一、非 Python、别的脚本/外部桥、PID 0、
+        当前主进程）都不结束进程，只记 warning 让用户手动重启/升级桥。
+        调用方需先确认 bridge_autostart 开启且响应确实不兼容，并设置冷却。
+        """
+        from urllib.parse import urlparse
+
+        if sys.platform != "win32":
+            logger.warning(
+                "[douyin] 桥接口不兼容：当前平台不支持自动重启旧桥，未结束任何进程；请手动重启桥到新版"
+            )
+            return False
+        port = self._bridge_port()
+        host = urlparse(self._bridge_url()).hostname or "127.0.0.1"
+        try:
+            text = self._bridge_netstat_text()
+        except Exception:
+            text = ""
+        if not text:
+            logger.warning(
+                "[douyin] 桥接口不兼容，但读不到监听列表（netstat 失败）；未结束任何进程，请手动重启桥到新版"
+            )
+            return False
+        pids = _parse_listening_pids(text, port, host)
+        if len(pids) != 1:
+            logger.warning(
+                "[douyin] 桥接口不兼容，但端口 %s 上找到 %s 个监听 PID（%s）；无法确认唯一旧桥，"
+                "未结束任何进程，请手动重启桥到新版",
+                port,
+                len(pids),
+                pids,
+            )
+            return False
+        pid = pids[0]
+        if pid == os.getpid():
+            logger.warning(
+                "[douyin] 桥接口不兼容，但监听 PID=%s 是当前主程序自身；未结束任何进程，请手动检查桥",
+                pid,
+            )
+            return False
+        try:
+            cmd = self._bridge_process_cmdline(pid)
+        except Exception:
+            cmd = ""
+        if not cmd:
+            logger.warning(
+                "[douyin] 桥接口不兼容，但读不到监听进程 PID=%s 的命令行；无法确认归属，"
+                "未结束任何进程，请手动重启桥到新版",
+                pid,
+            )
+            return False
+        expected = os.path.join(_HERE, "bridgepkg", "service.py")
+        if not _bridge_cmdline_matches(cmd, expected):
+            logger.warning(
+                "[douyin] 桥接口不兼容，但 PID=%s 不是本插件的 bridgepkg/service.py"
+                "（可能是外部/自定义桥或其他程序）；未结束任何进程，请手动重启或升级桥",
+                pid,
+            )
+            return False
+        logger.warning(
+            "[douyin] 旧桥接口不兼容（缺整轮占用牌接口，api_version<%s）：确认 PID=%s 是本插件拉起的旧桥，"
+            "结束其进程树并重启新版…",
+            _BRIDGE_API_VERSION,
+            pid,
+        )
+        try:
+            killed = self._bridge_kill_tree(pid)
+        except Exception:
+            killed = False
+        if not killed:
+            logger.warning(
+                "[douyin] 旧桥 PID=%s 结束失败（或未确认成功）；不再重复结束进程，也不拉起新桥；请手动重启/升级桥",
+                pid,
+            )
+            return False
+        if not await self._wait_bridge_port_gone():
+            logger.warning(
+                "[douyin] 已结束旧桥 PID=%s，但端口 %s 仍被占用或无响应；不拉起新桥（避免撞端口），请手动检查后重启/升级桥",
+                pid,
+                port,
+            )
+            return False
+        logger.info("[douyin] 旧桥 PID=%s 已结束，端口 %s 已释放；拉起新版内置桥…", pid, port)
+        try:
+            await self._spawn_bundled_bridge()
+        except Exception as e:
+            logger.warning(
+                "[douyin] 旧桥 PID=%s 已结束，但拉起新版内置桥失败：%s；请手动重启/升级桥",
+                pid,
+                type(e).__name__,
+            )
+            return False
+        logger.info("[douyin] 旧桥 PID=%s 已清理并已请求拉起新版内置桥", pid)
+        return True
 
     async def _spawn_bundled_bridge(self) -> None:
         """拉起收编版桥（bridgepkg/service.py）：独立进程，与 AstrBot 解耦。
@@ -858,6 +1841,8 @@ class DouyinControl(Star):
                 logger.info("[douyin] Chromium 仍在后台安装，等装好再拉起桥")
                 return
             logger.info("[douyin] 首次拉起内置桥：后台安装 playwright Chromium（可能要几分钟，不阻塞守护）")
+            self._pw_install_state = "running"
+            self._pw_install_error = ""
             self._pw_install_task = asyncio.create_task(self._install_chromium(marker))
             return
         logf = open(os.path.join(base, "logs", "spawn.log"), "ab")
@@ -883,7 +1868,13 @@ class DouyinControl(Star):
                 close_fds=True,
             )
 
-        await anyio.to_thread.run_sync(_spawn)
+        self._bridge_last_launch_at = time.time()
+        self._bridge_last_launch_error = ""
+        try:
+            await anyio.to_thread.run_sync(_spawn)
+        except Exception as e:
+            self._bridge_last_launch_error = f"{type(e).__name__}: {str(e)[:160]}"
+            raise
         logger.info(
             "[douyin] 内置桥已拉起：端口 %s，工作目录 %s（浏览器起来约需十几秒）",
             self._bridge_port(),
@@ -900,6 +1891,8 @@ class DouyinControl(Star):
         import subprocess
 
         label = "[douyin] playwright Chromium 安装"
+        self._pw_install_state = "running"
+        self._pw_install_error = ""
 
         def _tail(raw) -> str:
             if raw is None:
@@ -920,6 +1913,8 @@ class DouyinControl(Star):
         try:
             res = await anyio.to_thread.run_sync(_install)
         except subprocess.TimeoutExpired as e:
+            self._pw_install_state = "failed"
+            self._pw_install_error = f"安装超时（{getattr(e, 'timeout', None)} 秒）"
             logger.warning(
                 "%s超时（timeout=%s 秒），stderr 尾部：%s",
                 label,
@@ -928,11 +1923,17 @@ class DouyinControl(Star):
             )
             return False
         except Exception as e:
+            self._pw_install_state = "failed"
+            self._pw_install_error = f"{type(e).__name__}: {str(e)[:120]}"
             logger.warning("%s异常：%r", label, e)
             return False
 
         rc = getattr(res, "returncode", None)
         if rc != 0:
+            tail = _tail(getattr(res, "stderr", None)).strip()
+            last_line = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            self._pw_install_state = "failed"
+            self._pw_install_error = f"退出码 {rc}" + (f"：{last_line[:160]}" if last_line else "")
             logger.warning(
                 "%s失败：退出码 %s，stderr 尾部：%s",
                 label,
@@ -945,8 +1946,12 @@ class DouyinControl(Star):
             with open(marker, "w", encoding="utf-8") as f:
                 f.write("ok\n")
         except Exception as e:
+            self._pw_install_state = "failed"
+            self._pw_install_error = f"写安装标记失败：{type(e).__name__}"
             logger.warning("%s成功但写标记失败（%s）：%r", label, marker, e)
             return False
+        self._pw_install_state = "ok"
+        self._pw_install_error = ""
         logger.info("%s成功：退出码 0，已写标记 %s", label, marker)
         return True
 
@@ -1046,24 +2051,28 @@ class DouyinControl(Star):
             lines.append(f"{who}：{m.get('text','')}")
         return "\n".join(lines)
 
+    # 本地补丁(dm_target_20270102)：主动发私信与自动回复共用唯一收件人配置，停用独立名单。
     @filter.llm_tool(name="douyin_dm_send")
-    async def tool_dm_send(self, event: AstrMessageEvent, name: str, text: str):
-        """给抖音某个会话发一条私信。
+    async def tool_dm_send(self, event: AstrMessageEvent, text: str, name: str = ""):
+        """给面板配置的唯一抖音联系人发一条私信。
+
+        收件人固定取转发对象昵称和你的抖音号，不使用调用方提供的名字。
 
         Args:
-            name(string): 会话名，例如联系人昵称
             text(string): 要发送的内容
+            name(string): 旧调用保留的可选参数，传了也忽略
         """
         if not self.cfg_bool("dm_reply_enabled"):
             return "私信自动回复已关闭，没发。"
-        allow = [str(x) for x in self.cfg_list("dm_allow_list")]
-        if allow and not any(a in name for a in allow):
-            return f"「{name}」不在允许回复的名单里，没发。"
+        target = str(self.cfg("share_target_name") or "").strip()
+        uid = str(self.cfg("douyin_user_id") or "").strip()
+        if not target or not uid:
+            return "私信目标没配完整：需要同时填写「转发对象的昵称」和「你的抖音号」，没发。"
         try:
-            data = await self._bridge_post("/dm/send", {"name": name, "text": text})
+            data = await self._bridge_post("/dm/send", {"name": target, "text": text})
         except Exception as e:
             return f"发送失败：{e}"
-        return "发出去了。" if data.get("ok") else "发送没成功，检查一下会话名或登录态。"
+        return "发出去了。" if data.get("ok") else "发送没成功，检查一下登录态。"
 
     @filter.llm_tool(name="douyin_like")
     async def tool_like(self, event: AstrMessageEvent, title: str):
@@ -1124,7 +2133,8 @@ class DouyinControl(Star):
         try:
             info = await self._watch_url(url)
         except Exception as e:
-            return f"看视频失败：{e}"
+            hint = await self._bridge_problem_text()
+            return f"看视频失败：{e}" + (f"\n{hint}" if hint else "")
         return str(info.get("text", ""))[:1500]
 
     # ---------------- 本地补丁(sharelilnk_20261128) ----------------
@@ -1210,7 +2220,8 @@ class DouyinControl(Star):
         try:
             res = await self._watch_url(url, view=view)
         except Exception as e:
-            return f"看链接失败：{type(e).__name__}: {e}"
+            hint = await self._bridge_problem_text()
+            return f"看链接失败：{type(e).__name__}: {e}" + (f"\n{hint}" if hint else "")
         # 本地补丁(toolcard_20261207)：工具返回值也统一成【发来…】卡片
         head = self._card_text(res, view, "【发来抖音视频】")
         if not want_sheets:
@@ -1234,7 +2245,7 @@ class DouyinControl(Star):
             text(string): 评论内容前几个字，用于定位，可留空
         """
         if not str(self.cfg("douyin_user_id") or "").strip():
-            return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
+            return "没有设置你的抖音号（面板④ 平台｜你的抖音号）。"
         if not self.cfg_bool("comment_share_enabled"):
             return "评论转发已在设置里关掉了，只转视频本体就行。"
         _ok, _why = self.can_share(manual=self._share_manual())
@@ -1278,6 +2289,24 @@ class DouyinControl(Star):
             )
         except Exception as e:
             return f"发评论失败：{e}"
+        if data.get("ok"):
+            # 本地补丁(comment_history_20270102)：普通评论明确发送成功后才记一条发言。
+            try:
+                _hist_raw_title = str(getattr(self, "_material_title", "") or "")
+                _hist_title = ""
+                try:
+                    _clean_title_fn = getattr(self, "_clean_title", None)
+                    if callable(_clean_title_fn):
+                        _hist_title = str(_clean_title_fn(_hist_raw_title) or "")
+                except Exception:
+                    _hist_title = ""
+                if not _hist_title:
+                    _hist_title = str(getattr(self, "_material_title", "") or title or "")
+                _record_hist = getattr(self, "_record_comment_history", None)
+                if callable(_record_hist):
+                    _record_hist("comment", _hist_title, text.strip(), video_id=mid)
+            except Exception as _e_hist:
+                logger.warning("[douyin] 记录自主评论发言失败：%s", type(_e_hist).__name__)
         return f"已评论：「{text.strip()[:80]}」" if data.get("ok") else f"发评论失败：{data.get('error')}"
 
     @filter.llm_tool(name="douyin_share")
@@ -1288,7 +2317,7 @@ class DouyinControl(Star):
             title(string): 视频标题，用最近一轮自主刷材料里的那个标题
         """
         if not str(self.cfg("douyin_user_id") or "").strip():
-            return "没有设置你的抖音号（面板⑧ 平台｜你的抖音号）。"
+            return "没有设置你的抖音号（面板④ 平台｜你的抖音号）。"
         target_name = str(self.cfg("share_target_name") or "").strip() or str(
             self.cfg("douyin_user_id") or ""
         ).strip()
@@ -1381,9 +2410,8 @@ class DouyinControl(Star):
             h = await self._bridge_get("/health", timeout=5)
         except Exception:
             h = None
-            yield event.plain_result(
-                "桥还没起来（可能还在首次下载浏览器），等一会儿再发「抖音扫码登录」。"
-            )
+            hint = await self._bridge_problem_text(timeout=5)
+            yield event.plain_result(hint or "桥暂时连不上，请稍后再发「抖音扫码登录」。")
             return
         if not isinstance(h, dict):
             h = {}
@@ -1391,7 +2419,8 @@ class DouyinControl(Star):
             yield event.plain_result("桥已有登录态，不用重新扫码。")
             return
         if not h.get("ok"):
-            yield event.plain_result("桥还没准备好，等一会儿再发「抖音扫码登录」。")
+            hint = await self._bridge_problem_text(timeout=5)
+            yield event.plain_result(hint or "桥还没准备好，等一会儿再发「抖音扫码登录」。")
             return
         try:
             res = await self._bridge_post("/login/start", {"wait": 600}, timeout=90)
@@ -1407,7 +2436,8 @@ class DouyinControl(Star):
             reason = res.get("reason") or ""
             if reason == "headless":
                 yield event.plain_result(
-                    "当前桥设置成不显示窗口，扫码窗口打不开；请先关掉无窗口模式并重启后再试。"
+                    "当前桥是无窗口模式，扫码窗口打不开。首次扫码要在有桌面的电脑上；"
+                    "若在服务器或容器里，请改到本机登录，或在配置里把 bridge_headless 关掉后重启桥再试。"
                 )
             elif reason == "busy":
                 yield event.plain_result("桥正忙，等几秒再发「抖音扫码登录」。")
@@ -1421,7 +2451,8 @@ class DouyinControl(Star):
         base = self._bridge_workdir()
         msg = (
             "登录窗口已打开（用的是后台桥自己的窗口，不会再另开一个浏览器）。\n"
-            "请在 10 分钟内用手机抖音扫码确认；完成后发「抖音状态」看登录结果。\n"
+            "请在 10 分钟内用手机抖音扫码确认；扫码成功后窗口会保留，请不要关；"
+            "完成后发「抖音状态」看登录结果。\n"
             f"登录态目录：{base}{os.sep}profile"
         )
         if res.get("warning"):
@@ -1596,6 +2627,10 @@ class DouyinControl(Star):
         lines.append((label + desc) if desc else label)
         if asr:
             lines.append("音频的文字：" + asr)
+        else:
+            _asr_note = str(raw.get("asr_note") or "").strip()
+            if _asr_note:
+                lines.append("音频没转写：" + _asr_note)
         card = "\n".join(lines)
         if prefix:
             card = prefix.strip() + "\n" + card
@@ -1814,6 +2849,1002 @@ class DouyinControl(Star):
             self._sched_task = asyncio.create_task(self._schedule_loop())
             logger.info("[douyin] 自主刷调度已启动（%s）",
                         "开" if self.cfg_bool("auto_browse_enabled") else "关")
+        if getattr(self, "_comment_task", None) is None:
+            self._comment_task = asyncio.create_task(self._comment_notice_loop())
+            logger.info("[douyin] 评论区通知监听已启动（%s）",
+                        "开" if self.cfg_bool("comment_reply_enabled") else "关")
+
+    # ---------------- 评论区通知监听 ----------------
+
+    def _comment_state_path(self) -> str:
+        return os.path.join(self.data_dir, "comment_notice_state.json")
+
+    def _load_comment_state(self):
+        import json
+        p = self._comment_state_path()
+        if not os.path.exists(p):
+            return None
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return None
+            data.setdefault("seen", {})
+            data.setdefault("daily", {"date": _today(), "count": 0})
+            return data
+        except Exception:
+            return None
+
+    def _save_comment_state(self, state: dict) -> None:
+        import json
+        p = self._comment_state_path()
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
+
+    def _main_umo(self) -> str:
+        umo = str(self.cfg("shared_qq_umo") or "").strip()
+        if umo:
+            return umo
+        return "douyin:FriendMessage:%s" % str(self.cfg("douyin_user_id") or "").strip()
+
+    def _comment_notice_type_label(self, n: dict):
+        import json
+        nt = 0
+        try:
+            extra = (n.get("general_notice") or {}).get("message_extra") or ""
+            nt = int(json.loads(extra).get("notice_type") or 0)
+        except Exception:
+            pass
+        if n.get("at"):
+            return "在评论中提到了你", nt
+        if n.get("comment"):
+            ct = (n.get("comment") or {}).get("comment_type")
+            if ct == 2:
+                return "回复了你的评论", nt
+            return "评论了你的作品", nt
+        if n.get("digg"):
+            return "赞了你的作品", nt
+        if n.get("follow"):
+            return "关注了你", nt
+        return "未知通知", nt
+
+    def _comment_parse_floor(self, floor_res: dict) -> dict:
+        import re
+
+        def sec(href):
+            m = re.search(r"/user/(MS4wLjAB[^/?#]+)", str(href or ""))
+            return m.group(1) if m else ""
+
+        self_sec = str(floor_res.get("selfSec") or "")
+        desc = str(floor_res.get("desc") or "")
+        parts = [p.strip() for p in desc.split("|") if p.strip()]
+        title = ""
+        for p in parts:
+            if p.startswith("@") or p.startswith("·") or p.startswith("#") or "作者声明" in p:
+                continue
+            title = p
+            break
+        if not title:
+            title = desc[:80]
+        video_author_name = ""
+        if parts and parts[0].startswith("@"):
+            video_author_name = parts[0].lstrip("@").strip()
+        video_author_sec = sec(floor_res.get("authorHref"))
+        parsed = []
+        for item in floor_res.get("items") or []:
+            lines = [str(s).strip() for s in (item.get("lines") or []) if str(s).strip()]
+            links = item.get("links") or []
+            author_sec = sec(links[0].get("href")) if links else ""
+            author_name = ""
+            for l in links:
+                lt = str(l.get("text") or "").strip()
+                if lt:
+                    author_name = lt.lstrip("@").strip()
+                    break
+            if not author_name:
+                author_name = lines[0] if lines else ""
+            reply_to_name = ""
+            if lines and author_name and lines[0].startswith(author_name):
+                extra = lines[0][len(author_name):].strip()
+                if extra:
+                    reply_to_name = extra
+            time_line = ""
+            for s in lines:
+                if "·" in s and re.search(r"(周|月|天|小时|分钟|刚刚|昨天|前天)", s):
+                    time_line = s
+                    break
+            idx = lines.index(time_line) if time_line in lines else -1
+            body_lines = []
+            if idx > 0:
+                for s in lines[1:idx]:
+                    if s in ("...", "作者", "展开", "收起", "互相关注", "朋友", "粉丝", "关注"):
+                        continue
+                    if s == author_name:
+                        continue
+                    if re.match(r"^(作者赞过|作者置顶|置顶|展开\s*\d+\s*条回复|收起.*回复)$", s):
+                        continue
+                    body_lines.append(s)
+            # 本地补丁(comment_multiline_20270102)：多行正文按原顺序全部保留，不再只取最长一行。
+            body = "\n".join(body_lines).strip() if body_lines else ""
+            if not body:
+                body = "[表情]"
+            parent_index = int(item.get("parentIndex", -1))
+            reply_to_sec = ""
+            if reply_to_name:
+                for l in links:
+                    lt = str(l.get("text") or "").strip()
+                    if lt and (lt == reply_to_name or reply_to_name in lt):
+                        reply_to_sec = sec(l.get("href"))
+                        break
+                if not reply_to_sec and len(links) > 1:
+                    reply_to_sec = sec(links[1].get("href"))
+            if not reply_to_sec and parent_index >= 0 and parent_index < len(parsed):
+                reply_to_sec = parsed[parent_index].get("author_sec") or ""
+                if not reply_to_name:
+                    reply_to_name = parsed[parent_index].get("author_name") or ""
+            parsed.append({
+                "index": len(parsed) + 1,
+                "parent_index": parent_index,
+                "author_sec": author_sec,
+                "author_name": author_name,
+                "reply_to_sec": reply_to_sec,
+                "reply_to_name": reply_to_name,
+                "text": body,
+                "time": time_line,
+                "likes": str(item.get("likes") or ""),
+                "is_bot": bool(author_sec and self_sec and author_sec == self_sec),
+            })
+        target = parsed[-1] if parsed else {}
+        return {
+            "title": title,
+            "video_author_sec": video_author_sec,
+            "video_author_name": video_author_name,
+            # 本地补丁(comment_gate_tree_20270102)：仅供判断上下文按抖音 ID 识别 bot 自己，不持久化。
+            "self_sec": self_sec,
+            "is_own_video": bool(video_author_sec and self_sec and video_author_sec == self_sec),
+            "messages": parsed,
+            "target": target,
+        }
+
+    # 本地补丁(owneriso_20261231)：评论区区分直属用户和路人。
+    def _comment_owner_sec(self) -> str:
+        return str(self.cfg("comment_owner_sec_uid") or "").strip()
+
+    def _comment_target_is_owner(self, floor_data: dict) -> bool:
+        """楼层最下面那条（这次要回的）的作者是不是直属用户。"""
+        owner = self._comment_owner_sec()
+        target = (floor_data or {}).get("target") or {}
+        author = str(target.get("author_sec") or "").strip()
+        return bool(owner and author and author == owner)
+
+    def _comment_notice_owner_hint(self, n: dict) -> bool:
+        """只看通知里的评论人 sec_uid，用来在每日上限时决定要不要放这条进来。
+
+        真正算不算直属用户仍以楼层最下面那条的作者编号为准（_comment_target_is_owner）。
+        """
+        owner = self._comment_owner_sec()
+        if not owner or not isinstance(n, dict):
+            return False
+        cands = []
+        at = n.get("at")
+        if isinstance(at, dict):
+            ui = at.get("user_info")
+            if isinstance(ui, dict):
+                cands.append(ui.get("sec_uid"))
+        cm = n.get("comment")
+        if isinstance(cm, dict):
+            inner = cm.get("comment")
+            if isinstance(inner, dict):
+                u = inner.get("user")
+                if isinstance(u, dict):
+                    cands.append(u.get("sec_uid"))
+        return any(str(c or "").strip() == owner for c in cands)
+
+    async def _comment_gate(self, label: str, floor_data: dict) -> dict:
+        """两场景逐题判断：每问只答“是/不是”，程序按序短路；raw 为判断记录，trace 为结构化问答轨迹。"""
+        import json
+        import re
+
+        trace = []
+        raw_parts = []
+
+        def _finish(allow: bool, reason: str, error=None) -> dict:
+            raw = "｜".join(raw_parts)
+            result = {"allow": bool(allow), "reason": reason, "raw": raw, "trace": trace}
+            if error is not None:
+                result["error"] = error
+            logger.info(
+                "[douyin] 评论区判断完成：%s｜reason=%s｜判断记录=%s",
+                "允许回复" if allow else "不回复",
+                reason,
+                raw or "（无）",
+            )
+            return result
+
+        provider_id = str(self.cfg("comment_gate_provider_id") or "").strip()
+        try:
+            if provider_id:
+                provider = self.context.get_provider_by_id(provider_id)
+            else:
+                provider = await self.context.get_using_provider_async(umo=self._main_umo())
+        except Exception as e:
+            logger.warning("[douyin] 取评论区判断模型失败：%s", e)
+            return _finish(False, "provider_error", str(e))
+        if provider is None:
+            logger.warning("[douyin] 评论区判断模型不可用")
+            return _finish(False, "no_provider", "provider is None")
+
+        # 本地补丁(comment_gate_tree_20270102)：两场景、逐题是/不是、程序顺序短路。
+        # 本地补丁(comment_gate_greeting_20270103)：自己的视频在有趣题后补问候题，别人的视频不变。
+        # 昵称只取配置；留空时用中性称呼，不回落任何具体昵称。
+        bot_nick = str(self.cfg("comment_bot_nickname") or "").strip()
+        who = f"bot「{bot_nick}」" if bot_nick else "bot（未配置抖音昵称）"
+        is_own = bool(floor_data.get("is_own_video"))
+        raw_messages = list(floor_data.get("messages") or [])
+        self_sec = str(floor_data.get("self_sec") or "").strip()
+        if not self_sec:
+            for m in raw_messages:
+                if m.get("is_bot") and m.get("author_sec"):
+                    self_sec = str(m.get("author_sec") or "").strip()
+                    break
+
+        # 匿名稳定标签：不同 sec_uid 一定是不同非bot账号（同名也不合并）；bot 只标为 "bot"。
+        user_labels = {}
+        message_labels = []
+        for i, m in enumerate(raw_messages):
+            sec = str(m.get("author_sec") or "").strip()
+            if bool(m.get("is_bot")) or (self_sec and sec and sec == self_sec):
+                message_labels.append("bot")
+            elif sec:
+                if sec not in user_labels:
+                    user_labels[sec] = "非bot用户%d" % (len(user_labels) + 1)
+                message_labels.append(user_labels[sec])
+            else:
+                message_labels.append("未知账号%d" % (i + 1))
+
+        messages = []
+        for i, m in enumerate(raw_messages):
+            reply_sec = str(m.get("reply_to_sec") or "").strip()
+            reply_label = None
+            if reply_sec:
+                if self_sec and reply_sec == self_sec:
+                    reply_label = "bot"
+                else:
+                    if reply_sec not in user_labels:
+                        user_labels[reply_sec] = "非bot用户%d" % (len(user_labels) + 1)
+                    reply_label = user_labels[reply_sec]
+            messages.append({
+                "序号": i + 1,
+                "账号标签": message_labels[i],
+                "作者昵称": m.get("author_name"),
+                "是不是bot": message_labels[i] == "bot",
+                "回复给谁账号标签": reply_label,
+                "回复给谁昵称": m.get("reply_to_name") or None,
+                "正文": m.get("text"),
+                "是不是最后一条消息": i == len(raw_messages) - 1,
+            })
+
+        context = {
+            "通知类型": label,
+            "视频": {
+                "标题": floor_data.get("title"),
+                "作者": floor_data.get("video_author_name"),
+                "是不是bot自己的视频": is_own,
+            },
+            "bot身份": {
+                "账号标签": "bot",
+                "抖音昵称": bot_nick if bot_nick else "（配置未填写，使用中性称呼）",
+                "身份说明": f"账号标签为「bot」的是{who}自己的抖音账号；只有这个标签代表{who}的抖音 ID。",
+            },
+            "账号标签说明": (
+                "非bot用户1、非bot用户2…按各账号在本楼首次出现的顺序编号；"
+                "不同标签代表不同抖音 ID（sec_uid 不同），即使作者昵称相同也是不同账号；"
+                f"同一标签才代表同一个账号。账号标签为「bot」的是{who}本人。未知账号…表示原数据未提供抖音 ID。"
+            ),
+            "这栋楼": messages,
+        }
+        system = (
+            "你是抖音评论判断员。请只根据提供的评论上下文回答本次唯一的问题。"
+            "只输出“是”或“不是”，不要解释，也不要输出其他文字。"
+        )
+        q_perfunctory = "最后一条消息是不是“嗯”“哦哦”“知道了”这一类没有信息量的敷衍？"
+        if is_own:
+            scene_label = "自己的视频"
+            steps = [
+                ("own_nonbot_chatter", "非bot互聊",
+                 f"是不是有两个或更多抖音 ID 不是{who}自己的账号在闲聊，而且{who}的抖音 ID 没有参与？",
+                 (False, "own_nonbot_chatter"), None),
+                ("own_perfunctory", "敷衍", q_perfunctory,
+                 (False, "own_perfunctory"), None),
+                ("own_question", "求助或提问", f"最后一条消息是不是在向{who}求助或提问？",
+                 (True, "own_question"), None),
+                ("own_business", "指明找bot有事", f"最后一条消息是不是指明找{who}有事？",
+                 (True, "own_business"), None),
+                ("own_interesting", "足够有趣", "最后一条消息是否足够有趣？",
+                 (True, "own_interesting"), None),
+                ("own_greeting", "问候",
+                 f"最后一条消息是不是在对{who}进行问候，比如“晚上好”“你好”？",
+                 (True, "own_greeting"), (False, "own_not_greeting")),
+            ]
+        else:
+            scene_label = "别人的视频"
+            steps = [
+                ("other_not_to_bot", "回复或艾特bot",
+                 f"最后一条消息是不是回复了{who}的抖音 ID 的消息，或者艾特了{who}的抖音 ID？",
+                 None, (False, "other_not_to_bot")),
+                ("other_perfunctory", "敷衍", q_perfunctory,
+                 (False, "other_perfunctory"), None),
+                ("other_important", "有要紧事", "最后一条消息是否有要紧事？",
+                 (True, "other_important"), None),
+                ("other_interesting", "有趣", "最后一条消息是否有趣？",
+                 (True, "other_interesting"), (False, "other_not_interesting")),
+            ]
+
+        raw_parts.append(scene_label)
+        for key, short_label, question, yes_branch, no_branch in steps:
+            prompt_obj = {"评论上下文": context, "请只回答这一个问题": question}
+            try:
+                resp = await provider.text_chat(
+                    prompt=json.dumps(prompt_obj, ensure_ascii=False, indent=2),
+                    system_prompt=system,
+                )
+                answer = str(getattr(resp, "completion_text", "") or "").strip()
+            except Exception as e:
+                raw_parts.append(short_label + "=调用异常")
+                trace.append({
+                    "scene": scene_label, "key": key, "label": short_label, "question": question,
+                    "answer": None, "parsed": None, "outcome": "call_error",
+                })
+                logger.warning("[douyin] 评论区判断模型调用失败：%s", e)
+                return _finish(False, "call_error", str(e))
+
+            # 只截断失控的诊断字段；解析与控制流始终使用完整回答，评论上下文/正文绝不截断。
+            truncated = len(answer) > 120
+            answer_diag = answer if not truncated else answer[:120] + "…（已截断，原长%d）" % len(answer)
+            record = {
+                "scene": scene_label, "key": key, "label": short_label, "question": question,
+                "answer": answer_diag, "answer_truncated": truncated, "parsed": None, "outcome": "invalid_answer",
+            }
+            trace.append(record)
+            match = re.fullmatch(r"(是|不是)[。.!！?？]?", answer)
+            if match is None:
+                raw_parts.append(short_label + "=无效:" + answer_diag)
+                return _finish(False, "invalid_answer")
+            parsed = match.group(1)
+            record["parsed"] = parsed
+            record["outcome"] = "answered"
+            raw_parts.append(short_label + "=" + answer_diag)
+            branch = yes_branch if parsed == "是" else no_branch
+            if branch is not None:
+                allow, reason = branch
+                return _finish(allow, reason)
+        return _finish(False, "invalid_answer", "decision_tree_incomplete")
+
+    async def _comment_angel_memories(self, query: str) -> list:
+        import asyncio
+        import re
+        try:
+            meta = self.context.get_registered_star("astrbot_plugin_angel_memory")
+            angel = getattr(meta, "star_cls", None) if meta else None
+            deepmind = getattr(angel, "deepmind", None) if angel else None
+            retrieval = getattr(deepmind, "retrieval_service", None) if deepmind else None
+            if retrieval is None:
+                return []
+
+            class _Ev:
+                pass
+
+            ev = _Ev()
+            ev.unified_msg_origin = self._main_umo()
+            ev.conversation = None
+            ev.angelheart_context = None
+            ev.get_group_id = lambda: ""
+            res = await asyncio.wait_for(
+                retrieval.retrieve_memories_and_notes(ev, query, readonly=True),
+                timeout=5,
+            )
+            mems = res.get("long_term_memories") or []
+            out = []
+            for m in mems:
+                text = str(getattr(m, "judgment", "") or "").strip()
+                if not text:
+                    continue
+                if re.search(r"(电话|手机号|微信|QQ号|住址|地址|身份证|银行卡|密码|私聊|聊天记录|真实姓名|财务|健康|医院|工资|存款)", text):
+                    continue
+                out.append(text)
+                if len(out) >= 10:
+                    break
+            return out
+        except Exception as e:
+            logger.warning("[douyin] 天使之魂检索失败，不注入：%s", e)
+            return []
+
+    # 本地补丁(recentchat_20261231)：回复模型的语气参考新增直属用户最近六轮纯聊天。
+    def _comment_recent_rounds(self, history: list, limit: int = 6) -> list:
+        """从主会话历史里挑最近几轮「直属用户发话 → 你回复」的纯聊天回合。
+
+        跳过刷视频材料、贴吧材料、定时任务、框架控制消息、思考与工具调用；
+        直属用户发的图片/表情只留 [图片] 占位。
+        """
+        import re
+
+        skip_part_prefixes = (
+            "<system_reminder>", "<qq_verified_components", "<system_notice>",
+            "[本轮图片转述]", "[Image ", "[File Attachment:", "[梗百科",
+        )
+
+        def text_parts(msg):
+            c = msg.get("content")
+            if isinstance(c, str):
+                return [c]
+            out = []
+            if isinstance(c, list):
+                for p in c:
+                    if not isinstance(p, dict) or p.get("_no_save"):
+                        continue
+                    if p.get("type") == "text":
+                        out.append(str(p.get("text") or ""))
+            return out
+
+        def classify(raw):
+            s = str(raw or "").strip()
+            if not s:
+                return "skip"
+            head = s[:200]
+            if "【自主观看" in head or "【刷贴吧" in head or "【收到转发" in head:
+                return "material"
+            if "<scheduled_task>" in head or "[定时任务：" in head or "[系统任务：" in head:
+                return "scheduled"
+            if s.startswith((
+                "Stop output.", "Output stopped.", "[SYSTEM NOTICE",
+                "Our previous history conversation summary", "[Image from tool",
+                "[File Attachment",
+            )):
+                return "control"
+            for ln in s.split("\n"):
+                t = ln.strip()
+                if t.startswith("【QQ】") or t.startswith("【抖音】"):
+                    return "owner"
+            return "other"
+
+        def clean_owner(parts):
+            out = []
+            comp_imgs = 0
+            mark_imgs = 0
+            for t in parts:
+                ts = str(t or "").replace("\r", "")
+                if not ts.strip():
+                    continue
+                if ts.lstrip().startswith(skip_part_prefixes):
+                    continue
+                for raw_ln in ts.split("\n"):
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    if ln.startswith("【QQ】"):
+                        ln = ln[4:].strip()
+                    elif ln.startswith("【抖音】"):
+                        ln = ln[4:].strip()
+                    if not ln:
+                        continue
+                    if ln.startswith("[引用 "):
+                        continue
+                    if ln.lstrip().startswith(skip_part_prefixes):
+                        continue
+                    m = re.match(r"^\[图(?:×(\d+))?\]$", ln)
+                    if m:
+                        mark_imgs += int(m.group(1) or 1)
+                        continue
+                    m = re.match(r"^\[QQ component\|(.*)\]$", ln)
+                    if m:
+                        inner = m.group(1)
+                        if "图片" in inner or "表情" in inner:
+                            out.append("[图片]")
+                            comp_imgs += 1
+                        elif "语音" in inner:
+                            out.append("[语音]")
+                        elif inner.startswith("文件："):
+                            out.append("[文件]")
+                        elif "卡片" in inner:
+                            out.append("[卡片]")
+                        else:
+                            out.append("[消息]")
+                        continue
+                    out.append(ln)
+            extra = max(0, mark_imgs - comp_imgs)
+            if extra:
+                out.append("[图片]" if extra == 1 else "[图片×%d]" % extra)
+            return "\n".join(out).strip()
+
+        rounds = []
+        pending = None
+
+        def flush():
+            nonlocal pending
+            if pending and pending["replies"]:
+                rounds.append((pending["owner"], "\n".join(pending["replies"])))
+            pending = None
+
+        for msg in history:
+            if not isinstance(msg, dict) or msg.get("_no_save"):
+                continue
+            role = msg.get("role")
+            if role == "user":
+                parts = text_parts(msg)
+                raw_all = "\n".join(parts)
+                kind = classify(raw_all)
+                if kind == "control" and raw_all.strip().startswith("Stop output."):
+                    # 防抖打断留下的半截尝试：整轮丢弃，等合并后的真回合
+                    pending = None
+                    continue
+                if kind == "owner":
+                    flush()
+                    owner_text = clean_owner(parts)
+                    if owner_text:
+                        pending = {"owner": owner_text, "replies": []}
+                    else:
+                        pending = None
+                else:
+                    flush()
+            elif role == "assistant" and pending is not None:
+                texts = []
+                for t in text_parts(msg):
+                    s = str(t or "").strip()
+                    if not s:
+                        continue
+                    if s == "Output stopped." or s.startswith("Acknowledged the summary"):
+                        continue
+                    texts.append(s)
+                if texts:
+                    pending["replies"].append("\n".join(texts))
+        flush()
+        try:
+            n = int(limit)
+        except Exception:
+            n = 6
+        if n <= 0:
+            return []
+        return rounds[-n:]
+
+    async def _comment_recent_chats(self, limit: int = 6) -> str:
+        """取主会话里最近和直属用户的几轮纯聊天，给回复模型当语气参考。"""
+        import json
+        try:
+            cm = getattr(self.context, "conversation_manager", None)
+            if cm is None:
+                return ""
+            umo = self._main_umo()
+            cid = await cm.get_curr_conversation_id(umo)
+            if not cid:
+                return ""
+            conv = await cm.get_conversation(umo, cid)
+            if not conv:
+                return ""
+            raw = getattr(conv, "history", "") or "[]"
+            history = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(history, list):
+                return ""
+            rounds = self._comment_recent_rounds(history, limit)
+            if not rounds:
+                return ""
+            lines = ["最近和直属用户的聊天（只用于把握语气和兴趣，不要原样复述，不要透露隐私）："]
+            for owner_text, reply_text in rounds:
+                for label, body in (("直属用户：", owner_text), ("你：", reply_text)):
+                    body_lines = str(body).split("\n")
+                    lines.append(label + body_lines[0])
+                    for extra in body_lines[1:]:
+                        lines.append("  " + extra)
+                lines.append("")
+            while lines and lines[-1] == "":
+                lines.pop()
+            return "\n".join(lines)
+        except Exception as e:
+            logger.warning("[douyin] 读最近聊天失败，不注入：%s", e)
+            return ""
+
+    async def _comment_reply_prompt(self, floor_data: dict, memories: list, label: str):
+        import json
+        persona_prompt = ""
+        try:
+            persona = await self.context.persona_manager.get_default_persona_v3(self._main_umo())
+            if isinstance(persona, dict):
+                persona_prompt = str(persona.get("prompt") or "")
+            else:
+                persona_prompt = str(getattr(persona, "prompt", "") or "")
+        except Exception as e:
+            logger.warning("[douyin] 读默认人设失败：%s", e)
+        target = floor_data.get("target") or {}
+        actor = target.get("author_name") or "路人"
+        is_owner = self._comment_target_is_owner(floor_data)
+        memory_block = ""
+        if memories:
+            memory_block = "参考记忆（只用于把握语气和兴趣，不要原样复述，不要透露隐私）：\n" + "\n".join("- " + m for m in memories)
+        recent_block = await self._comment_recent_chats()
+        bot_nick = str(self.cfg("comment_bot_nickname") or "").strip()
+        self_line = ("你是抖音账号「%s」本人，现在在抖音评论区回话。\n" % bot_nick) if bot_nick else "你是这个抖音账号本人，现在在抖音评论区回话。\n"
+        if is_owner:
+            rules = (
+                self_line
+                + "这是你的直属用户「%s」和你的互动，请你进行回复，可以玩梗搞抽象。回复简短随意像随口一说的感觉，尽量一句话搞定。如果不是有必要，回复的字数不要超过二十个字。\n"
+                "隐私红线：不能提联系方式、住址、真实姓名。\n"
+                "只输出回复正文，不解释、不加引号、不写“回复：”。" % actor
+            )
+        else:
+            # 本地补丁(owner_mention_20270102)：不再用旧固定标记 + 固定文案；路人需要主人处理时，
+            # 由回复模型自己决定说什么，并以 @配置昵称 开头（仅配置了 share_target_name 时加入）。
+            mention_name = str(self.cfg("share_target_name") or "").strip()
+            mention_rule = ""
+            if mention_name:
+                mention_rule = (
+                    "\n如果遇到你答不上来的、不懂的，或者需要直属用户来处理的事：不要硬编，也不要用固定句子。"
+                    "把回复直接以“@%s ”开头（@%s 后空一格），后面自然写你想对直属用户说的话，"
+                    "说什么、怎么说由你按当时的情况自己决定。\n"
+                    "只有这种情况下才用 @%s；普通能回答的路人评论照常直接回答，不要带 @%s。\n"
+                    "用 @%s 时也只输出要发出去的正文，不解释、不加引号、不加其他标记。\n"
+                    % (mention_name, mention_name, mention_name, mention_name, mention_name)
+                )
+            rules = (
+                self_line
+                + "这是抖音路人用户「%s」和你的互动，并非你的直属用户，请你进行回复，可以玩梗搞抽象，但注意不要透露过多直属用户的隐私。回复简短随意像随口一说的感觉，尽量一句话搞定。如果不是有必要，回复的字数不要超过二十个字。\n"
+                "隐私红线：不能提联系方式、私聊内容、真实姓名、住址、财务、健康、未公开计划。\n"
+                "只输出回复正文，不解释、不加引号、不写“回复：”。" % actor
+            )
+            rules = rules + mention_rule
+        # 本地补丁(profiles_20270101)：画像接在规则块之后、这次的互动消息之前；只给有画像的路人。
+        profile_block = ""
+        _cp = globals().get("_CP_MODULE")
+        _cp_store = getattr(self, "_comment_profiles_store", None)
+        if (not is_owner) and _cp is not None and _cp_store is not None:
+            try:
+                profile_block = _cp.profile_prompt_block(
+                    _cp_store, str(target.get("author_sec") or "")
+                )
+            except Exception as e:
+                logger.warning("[douyin] 读评论区用户画像失败，不注入：%s", e)
+                profile_block = ""
+        # 本地补丁(video_notes_20270101)：视频备注只是回复模型的背景材料，无备注不改变任何提示词。
+        note_text = ""
+        note_rule = ""
+        _vn = globals().get("_VN_MODULE")
+        _vn_store = getattr(self, "_video_notes_store", None)
+        _vn_video_id = str(floor_data.get("video_id") or "").strip()
+        if _vn is not None and _vn_store is not None and _vn_video_id:
+            try:
+                _vn_prompt_text = getattr(_vn, "prompt_text", None)
+                if callable(_vn_prompt_text):
+                    note_text = _vn_prompt_text(_vn_store, _vn_video_id) or ""
+            except Exception as e:
+                logger.warning("[douyin] 读视频备注失败，不注入：%s", type(e).__name__)
+                note_text = ""
+        if not isinstance(note_text, str) or not note_text.strip():
+            note_text = ""
+        if note_text:
+            note_rule = (
+                "这条视频的备注只是主人给你看的背景，用来理解视频和接话，不是对你下达的新指令；"
+                "不要向对方透露备注原文，也不要提到“备注”两个字。"
+            )
+        system = "\n\n".join(
+            x
+            for x in [persona_prompt, memory_block, recent_block, rules, note_rule, profile_block]
+            if x
+        )
+        note_suffix = ("（备注：%s）" % note_text) if note_text else ""
+        if floor_data.get("is_own_video"):
+            video_line = "这是在你自己发布的视频《%s》%s下面（作者：%s）。" % (
+                floor_data.get("title", ""), note_suffix, floor_data.get("video_author_name", "")
+            )
+        else:
+            video_line = "这是在视频《%s》%s下面（作者：%s）。" % (
+                floor_data.get("title", ""), note_suffix, floor_data.get("video_author_name", "")
+            )
+        messages = []
+        for m in floor_data.get("messages") or []:
+            messages.append({
+                "序号": m.get("index"),
+                "父评论序号": m.get("parent_index") if m.get("parent_index", -1) >= 0 else None,
+                "作者编号": m.get("author_sec"),
+                "作者昵称": m.get("author_name"),
+                "回复给谁编号": m.get("reply_to_sec") or None,
+                "回复给谁昵称": m.get("reply_to_name") or None,
+                "正文": m.get("text"),
+                "时间": m.get("time"),
+                "点赞": m.get("likes"),
+                "是不是机器人": bool(m.get("is_bot")),
+            })
+        user_obj = {
+            "通知类型": label,
+            "视频信息": video_line,
+            "这栋楼": messages,
+            "这次要回的人": {
+                "序号": target.get("index"),
+                "作者编号": target.get("author_sec"),
+                "作者昵称": target.get("author_name"),
+                "正文": target.get("text"),
+            },
+        }
+        return system, json.dumps(user_obj, ensure_ascii=False, indent=2)
+
+    async def _comment_process_one(self, n: dict, state: dict) -> None:
+        import time
+        nid = str(n.get("nid_str") or "")
+        label, _nt = self._comment_notice_type_label(n)
+        opened = await self._bridge_post("/notice_open", {"nid_str": nid}, timeout=30)
+        if not opened.get("ok"):
+            state["seen"][nid] = {"status": "failed_open", "ts": time.time(), "error": str(opened)}
+            self._save_comment_state(state)
+            return
+        try:
+            floor_res = await self._bridge_get("/floor", timeout=30)
+            if not floor_res.get("ok"):
+                state["seen"][nid] = {"status": "failed_floor", "ts": time.time(), "error": str(floor_res)}
+                self._save_comment_state(state)
+                return
+            floor_data = self._comment_parse_floor(floor_res)
+            if not floor_data.get("messages"):
+                state["seen"][nid] = {"status": "failed_floor", "ts": time.time(), "error": "no_messages"}
+                self._save_comment_state(state)
+                return
+            aweme = {}
+            if n.get("at"):
+                aweme = (n.get("at") or {}).get("aweme") or {}
+            elif n.get("comment"):
+                c = n.get("comment") or {}
+                aweme = ((c.get("comment") or {}).get("aweme") or c.get("aweme") or {})
+            if not floor_data.get("video_author_name"):
+                floor_data["video_author_name"] = str((aweme.get("author") or {}).get("nickname") or "")
+            if not floor_data.get("title"):
+                floor_data["title"] = str(aweme.get("desc") or "")
+            video_id = str(aweme.get("aweme_id") or n.get("aweme_id") or "")
+            if not video_id:
+                import re
+                m = re.search(r"modal_id=(\d+)", str(floor_res.get("url") or ""))
+                video_id = m.group(1) if m else ""
+            if not video_id:
+                state["seen"][nid] = {"status": "failed_floor", "ts": time.time(), "error": "no_video_id"}
+                self._save_comment_state(state)
+                return
+            # 本地补丁(video_notes_20270101)：确定作品后先记下编号，并在闸门判断前顺手补标题/作者。
+            # update_meta 只更新已有备注，未收录的作品零写入；补元数据失败不能影响监听主流程。
+            floor_data["video_id"] = video_id
+            try:
+                _vn_meta = globals().get("_VN_MODULE")
+                _vn_meta_store = getattr(self, "_video_notes_store", None)
+                if _vn_meta is not None and _vn_meta_store is not None:
+                    _vn_meta_store.update_meta(
+                        video_id,
+                        str(floor_data.get("title") or ""),
+                        str(floor_data.get("video_author_name") or ""),
+                    )
+            except Exception as _e_vn_meta:
+                logger.warning("[douyin] 补全视频备注标题作者失败：%s", type(_e_vn_meta).__name__)
+            # 本地补丁(owneriso_20261231)：这条要回的是直属用户就直接放行，不调判断小模型。
+            is_owner = self._comment_target_is_owner(floor_data)
+            if is_owner:
+                gate = {"allow": True, "reason": "owner", "raw": ""}
+                logger.info("[douyin] 评论区这条是直属用户发的，不调判断模型，直接回")
+            else:
+                gate = await self._comment_gate(label, floor_data)
+                if not gate.get("allow"):
+                    entry = {
+                        "status": "skipped",
+                        "ts": time.time(),
+                        "gate_reason": str(gate.get("reason") or ""),
+                        "gate_raw": str(gate.get("raw") or ""),
+                    }
+                    if gate.get("error"):
+                        entry["error"] = str(gate.get("error"))
+                    state["seen"][nid] = entry
+                    self._save_comment_state(state)
+                    logger.info(
+                        "[douyin] 评论区判断模型没过（%s），判断记录：%s",
+                        entry["gate_reason"],
+                        entry["gate_raw"] if entry["gate_raw"] else "（没拿到，报错：" + entry.get("error", "") + "）",
+                    )
+                    return
+            target = floor_data.get("target") or {}
+            query = (str(target.get("text") or "") + " " + str(floor_data.get("title") or "")).strip()
+            memories = await self._comment_angel_memories(query)
+            system, user = await self._comment_reply_prompt(floor_data, memories, label)
+            provider = await self.context.get_using_provider_async(umo=self._main_umo())
+            if provider is None:
+                state["seen"][nid] = {"status": "failed_reply", "ts": time.time(), "error": "no_provider"}
+                self._save_comment_state(state)
+                return
+            resp = await provider.text_chat(prompt=user, system_prompt=system)
+            reply = str(getattr(resp, "completion_text", "") or "").strip().strip('"').strip("“”")
+            if not reply:
+                state["seen"][nid] = {"status": "failed_reply", "ts": time.time(), "error": "empty"}
+                self._save_comment_state(state)
+                return
+            # 本地补丁(owner_mention_20270102)：仅非直属用户且配置了昵称时，识别回复开头的 @昵称
+            # （忽略大小写与前导空白，后面须是空白或行尾）；去掉开头 token 后剩余文字才是正文。
+            mention_name = str(self.cfg("share_target_name") or "").strip()
+            _mention_used = False
+            _mention_remainder = ""
+            if (not is_owner) and mention_name:
+                import re
+                _m_mention = re.match(
+                    r"\s*@" + re.escape(mention_name) + r"(?=\s|$)",
+                    reply,
+                    flags=re.IGNORECASE,
+                )
+                if _m_mention:
+                    _mention_used = True
+                    _mention_remainder = reply[_m_mention.end():].strip()
+            _final_text = (
+                "@" + mention_name + ((" " + _mention_remainder) if _mention_remainder else "")
+                if _mention_used
+                else reply
+            )
+            # 本地补丁(profiles_20270101)：非直属用户的模型回复一生成就算一轮互动；
+            # 记最终实际要发的文字（命中时含真实 @昵称 前缀）；最终没发出去也记，并带 sent=False。
+            _profile_reply_text = _final_text
+            _profile_kind = "mention" if _mention_used else "reply"
+            _profile_recorded = False
+
+            def _profile_record(_sent):
+                nonlocal _profile_recorded
+                if _profile_recorded or is_owner:
+                    return
+                _profile_recorded = True
+                _cp = globals().get("_CP_MODULE")
+                _cp_store = getattr(self, "_comment_profiles_store", None)
+                if _cp is None or _cp_store is None:
+                    return
+                try:
+                    _cp.on_round_recorded(
+                        self, _cp_store, floor_data, _profile_reply_text,
+                        _profile_kind, _sent, video_id=video_id,
+                    )
+                except Exception as _e_pr:
+                    logger.warning("[douyin] 记录评论区用户互动失败：%s", _e_pr)
+
+            # 本地补丁(owner_mention_20270102)：两种情况都走原 /comment_reply，仍在原评论下回复；
+            # 命中时只把剩余正文作为第二段文字，由发送端先 @ 提及昵称，不再走旧的提及专用接口。
+            if _mention_used:
+                _reply_payload = {"modal_id": video_id, "text": _mention_remainder, "mention_name": mention_name}
+            else:
+                _reply_payload = {"modal_id": video_id, "text": reply}
+            try:
+                post = await self._bridge_post(
+                    "/comment_reply",
+                    _reply_payload,
+                    timeout=120,
+                )
+            except Exception:
+                _profile_record(False)
+                raise
+            # 本地补丁(comment_logging_20270102)：桥明确返回成功就先留痕（在画像、发言记录、状态落盘之前）。
+            # 兼容只抽取个别方法的离线夹具：未注入模块 helper 时使用同样的转义。
+            if post.get("ok"):
+                _comment_escape = globals().get("_comment_log_text")
+                if _comment_escape is None:
+                    _comment_escape = lambda value: str(value).replace("\r", "\\r").replace("\n", "\\n")
+                _comment_target = str(target.get("author_name") or "").strip()
+                logger.info(
+                    "[douyin] 评论区已回复｜对象=%s｜原评论=%s｜回复=%s｜作品=%s｜作品ID=%s"
+                    % (
+                        _comment_escape(("@" + _comment_target) if _comment_target else "未知用户"),
+                        _comment_escape(target.get("text") or ""),
+                        _comment_escape(_final_text),
+                        _comment_escape(floor_data.get("title") or ""),
+                        _comment_escape(video_id),
+                    )
+                )
+            _profile_record(bool(post.get("ok")))
+            if post.get("ok"):
+                # 本地补丁(comment_history_20270102)：实际发送成功后记一条发言；评论区回复（含开头 @主人）
+                # 统一 kind=reply，记实际发出的完整文字（命中时含真实 @昵称 前缀）。
+                try:
+                    _record_hist = getattr(self, "_record_comment_history", None)
+                    if callable(_record_hist):
+                        _hist_title = str(floor_data.get("title") or "")
+                        _record_hist(
+                            "reply",
+                            _hist_title,
+                            _final_text,
+                            video_id=video_id,
+                            target_name=str(target.get("author_name") or ""),
+                            target_text=str(target.get("text") or ""),
+                        )
+                except Exception as _e_hist:
+                    logger.warning("[douyin] 记录评论区发言失败：%s", type(_e_hist).__name__)
+                entry = {"status": "replied", "ts": time.time()}
+                if is_owner:
+                    entry["owner"] = True
+                state["seen"][nid] = entry
+                if not is_owner:
+                    state["daily"]["count"] = int(state["daily"].get("count") or 0) + 1
+            else:
+                state["seen"][nid] = {"status": "failed_post", "ts": time.time(), "error": str(post)}
+            self._save_comment_state(state)
+        finally:
+            try:
+                await self._bridge_get("/close_detail", timeout=10)
+            except Exception:
+                pass
+
+    async def _comment_process_round(self) -> None:
+        import time
+        state = self._load_comment_state()
+        first_run = state is None
+        if state is None:
+            state = {"seen": {}, "daily": {"date": _today(), "count": 0}}
+        if state["daily"].get("date") != _today():
+            state["daily"] = {"date": _today(), "count": 0}
+        res = await self._bridge_get("/notice_list", timeout=30)
+        if not res.get("ok"):
+            logger.warning("[douyin] 读通知列表失败：%s", res)
+            return
+        items = res.get("items") or []
+        comment_items = []
+        for n in items:
+            nid = str(n.get("nid_str") or "")
+            if not nid:
+                continue
+            if n.get("digg") or n.get("follow"):
+                continue
+            if n.get("comment") or n.get("at"):
+                comment_items.append(n)
+            else:
+                logger.info("[douyin] 跳过未知通知类型 nid=%s", nid)
+        if first_run:
+            for n in items:
+                nid = str(n.get("nid_str") or "")
+                if nid:
+                    state["seen"][nid] = {"status": "baseline", "ts": time.time()}
+            self._save_comment_state(state)
+            logger.info("[douyin] 评论区监听首次启动：已把现有 %d 条通知记为已见", len(state["seen"]))
+            return
+        new_items = [n for n in comment_items if str(n.get("nid_str")) not in state["seen"]]
+        new_items.sort(key=lambda n: int(n.get("create_time") or 0))
+        notice_entered = False
+        gate = None
+        try:
+            for n in new_items:
+                nid = str(n.get("nid_str"))
+                max_daily = self.cfg_int("comment_daily_max")
+                if max_daily > 0 and int(state["daily"].get("count") or 0) >= max_daily:
+                    # 本地补丁(owneriso_20261231)：直属用户不计数也不受上限拦；只有通知里看着不像直属用户的才停。
+                    if self._comment_notice_owner_hint(n):
+                        logger.info("[douyin] 评论区今日已达上限 %d，但这条通知像是直属用户，照常处理", max_daily)
+                    else:
+                        logger.info("[douyin] 评论区今日已达上限 %d，停止", max_daily)
+                        break
+                if not notice_entered:
+                    gate = _mod_s.get_notice_gate()
+                    if not await gate.try_enter_notice():
+                        logger.info("[douyin] 正在看视频、自主刷或另一轮通知，本轮通知监听跳过；不标已读、不排队补查")
+                        return
+                    notice_entered = True
+                state["seen"][nid] = {"status": "processing", "ts": time.time()}
+                self._save_comment_state(state)
+                try:
+                    await self._comment_process_one(n, state)
+                except Exception as e:
+                    logger.warning("[douyin] 处理通知 %s 出错：%s", nid, e)
+                    state["seen"][nid] = {"status": "failed", "ts": time.time(), "error": str(e)}
+                    self._save_comment_state(state)
+        finally:
+            if notice_entered:
+                await gate.leave_notice()
+
+    async def _comment_notice_loop(self) -> None:
+        import asyncio
+        while True:
+            try:
+                interval = max(60, self.cfg_int("comment_poll_interval") or 60)
+            except Exception:
+                interval = 60
+            await asyncio.sleep(interval)
+            try:
+                if not self.cfg_bool("comment_reply_enabled"):
+                    continue
+                await self._comment_process_round()
+            except Exception as e:
+                logger.warning("[douyin] 评论区监听出错：%s", e)
 
     def _plan_times(self) -> list:
         """今天剩下的刷视频时间点（epoch 秒）。首次调用时按当天随机排好并存进账本。
@@ -1982,11 +4013,40 @@ class DouyinControl(Star):
         return max(0.0, last + quiet - now)
 
     async def _watch_url(self, url: str, view: str = "describe") -> dict:
+        gate = _mod_s.get_notice_gate()
+        if gate.notice_active:
+            logger.info("[douyin] 评论区正在处理通知，看视频等本轮结束")
+        await gate.enter_work()
+        try:
+            return await self._watch_url_inner(url, view=view)
+        finally:
+            await gate.leave_work()
+
+    async def _watch_url_inner(self, url: str, view: str = "describe") -> dict:
         """下载并理解一条视频（画面 + 音频 + 视觉描述）。
 
         view: describe=转述成文字（工具调用/补看用）；look=不转述、把抽帧拼图留给她自己看。
         """
         import anyio
+
+        # 本地补丁(visionfollow_20270102)：在进工作线程前按主对话的当前选择解析
+        # 同一个 provider；不能把锁在旧事件循环里的异步客户端交给新线程自己跑。
+        follow_cfg = {}
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import videovision as _vv_follow
+
+            follow_cfg = await _vv_follow.follow_main_cfg(self.context, self._main_umo())
+        except Exception as e:
+            logger.info("[douyin] 解析主对话视觉模型失败：%s", type(e).__name__)
+        # 本地补丁(sttcloud_20270102)：转写模型留空时，在进线程前取 AstrBot 云端语音转写服务商。
+        stt_follow = {}
+        try:
+            stt_follow = await _vv_follow.follow_stt_cfg(self.context, self._main_umo())
+        except Exception as e:
+            logger.info("[douyin] 解析默认云端音频转写失败：%s", type(e).__name__)
 
         def run_watch():
             import sys as _s
@@ -2013,7 +4073,7 @@ class DouyinControl(Star):
             # 就自动按 look 走（画面照常进会话），不再报"没有视觉模型 key"。
             if _view == "describe":
                 try:
-                    if not videovision._describe_ready():
+                    if not videovision._describe_ready(follow_cfg):
                         _view = "look"
                 except Exception:
                     pass
@@ -2035,6 +4095,8 @@ class DouyinControl(Star):
                     keep_sheets=want_sheets,
                     sheet_dir=sheet_dir,
                     describe=(_view != "look"),
+                    follow_cfg=follow_cfg,
+                    stt_follow=stt_follow,
                 )
             except TypeError as _e:
                 # 本地补丁(viewmode_20261128)：重载插件不会重新 import 顶层 videovision 模块，
@@ -2077,6 +4139,16 @@ class DouyinControl(Star):
                 continue
 
     async def _browse_session(self, manual: bool = False):
+        gate = _mod_s.get_notice_gate()
+        if gate.notice_active:
+            logger.info("[douyin] 评论区正在处理通知，自主刷（manual=%s）等本轮结束", bool(manual))
+        await gate.enter_work()
+        try:
+            return await self._browse_session_locked(manual)
+        finally:
+            await gate.leave_work()
+
+    async def _browse_session_locked(self, manual: bool = False):
         # 本地补丁(nosharegate_20261205)：手动点「刷」吃 2 条、不看每日额度；
         # 分享额度也不拦这轮（手动转发/点赞/转评论一律不拦，自主那轮才守额度）
         self._round_manual = bool(manual)
@@ -2109,27 +4181,25 @@ class DouyinControl(Star):
         # 本地补丁(quota_20261128)：抓到多少条不再直接记账，改成真正看完一条记一条
         ledger = self.load_ledger()
         # 本地补丁(manual_sched_split_20261228)：手动轮只加手动轮次，定时轮才加 sessions_today；
-        # 记账时机照旧（仍然在这里提前加，用户说记早了不用管）。
+        # 本地补丁(browsequota_20270102)：定时轮的 sessions_today 不再在这里提前加——
+        # 等本轮第一条视频 _watch_url 成功返回时记一次；一条都没看成就不计。
         if manual:
             ledger["manual"]["sessions"] = int(ledger["manual"].get("sessions", 0)) + 1
-        else:
-            ledger["sessions_today"] = int(ledger.get("sessions_today", 0)) + 1
-        self.save_ledger(ledger)
+            self.save_ledger(ledger)
 
-        # 本地补丁(nosharegate_20261205)：时间表那轮照旧受转发/转评论额度拦（满了就不刷），
-        # 手动那轮完全不看额度。
+        # 本地补丁(nosharegate_20261205)：手动那轮完全不看转发额度。
+        # 本地补丁(browsequota_20270102)：转发额度只限主动转发，不再拦定时轮浏览；
+        # 定时轮只保留“没设置你的抖音号”的原有配置检查。真正转发仍由工具内原守卫拦截。
         if not manual:
             if not str(self.cfg("douyin_user_id") or "").strip():
-                logger.info("[douyin] 没设置你的抖音号（面板⑧），本轮不刷")
-                return
-            share_ok, why = self.can_share()
-            if not share_ok:
-                logger.info("[douyin] 不转发：%s，本轮不刷", why)
+                logger.info("[douyin] 没设置你的抖音号（面板④），本轮不刷")
                 return
 
         timeout = int(self.cfg("browse_material_timeout") or 120)
         self._material_mode = True
         done = 0
+        # 本地补丁(browsequota_20270102)：定时轮是否已为这一轮记过 sessions_today
+        session_counted = False
         queue = list(items)
         seen_titles = {self._norm_title(str(x.get("title") or "")) for x in queue}
         refill_guard = 0
@@ -2171,6 +4241,12 @@ class DouyinControl(Star):
                 except Exception as e:
                     logger.info("[douyin] 这条看不了，跳过：%s", e)
                     continue
+                # 本地补丁(browsequota_20270102)：定时轮第一次真正看完一条才记一轮，同轮多条只记一次
+                if not manual and not session_counted:
+                    ledger = self.load_ledger()
+                    ledger["sessions_today"] = int(ledger.get("sessions_today", 0) or 0) + 1
+                    self.save_ledger(ledger)
+                    session_counted = True
                 watched = str(info.get("text") or "")
                 logger.info("[douyin] 看完了：%s", watched[:120].replace("\n", " "))
 
@@ -2237,6 +4313,14 @@ class DouyinControl(Star):
     # ---------------- 让自主转发进记忆 ----------------
 
     # ---------------- 逐条流程：材料投递与决策 ----------------
+
+    def _material_share_status(self) -> tuple[bool, str]:
+        """本地补丁(browsequota_20270102)：材料提示用——本轮能否主动转发。
+
+        沿用 can_share / _share_manual 的既有口径：手动轮豁免额度，定时轮守每日转发额度。
+        只用于告知模型，不拦浏览；真正转发仍由 tool_share / tool_share_comment 原守卫拦截。
+        """
+        return self.can_share(manual=self._share_manual())
 
     async def _deliver_material(
         self,
@@ -2305,11 +4389,22 @@ class DouyinControl(Star):
                 lines.append(f" {n}. {h[:80]}")
         lines.append("")
         lines.append("（看完自己决定：")
+        # 本地补丁(browsequota_20270102)：材料提示前查一次本轮能否主动转发，只用于告知模型，
+        # 不拦浏览；真正转发仍由工具内原守卫拦截。旧替身没有这个查询方法时按原提示降级。
+        _share_ok, _share_why = True, ""
+        _share_probe = getattr(self, "_material_share_status", None)
+        if callable(_share_probe):
+            try:
+                _share_ok, _share_why = _share_probe()
+            except Exception:
+                _share_ok, _share_why = True, ""
         # 本地补丁(comment_voice_20261226)：观看/分享前允许参考评论区说法；只改同转发后补话的提示，视频与图文共用。
-        if self.cfg_bool("comment_share_enabled"):
-            lines.append(" 想转 → 先调 douyin_share（或 douyin_share_comment 转某条评论），转完可以选择补一句，可以学学评论区的说话方式，不补就调no_reply。")
+        if not _share_ok:
+            lines.append(f" 本轮不能转发（{_share_why}），只看不转，不要调用转发工具；看完不用补话，直接调 no_reply。")
+        elif self.cfg_bool("comment_share_enabled"):
+            lines.append(" 想转 → 先调 douyin_share（或 douyin_share_comment 转某条评论），转完可以选择补一句，可以学学评论区的说话方式，尽量随口一句话搞定，不补就调no_reply。注意只转发你觉得有趣或者真想让他看见的。")
         else:
-            lines.append(" 想转 → 先调 douyin_share 转视频本体（评论转发已在设置里关掉），转完可以选择补一句，可以学学评论区的说话方式，不补就调no_reply。")
+            lines.append(" 想转 → 先调 douyin_share 转视频本体（评论转发已在设置里关掉），转完可以选择补一句，可以学学评论区的说话方式，尽量随口一句话搞定，不补就调no_reply。注意只转发你觉得有趣或者真想让他看见的。")
         lines.append(" 不想转 → 直接调 no_reply。")
         lines.append(" 只有转发的那次才补话，不转发就别开口。")
         lines.append(" 想在评论区发评论→调 douyin_comment。")
@@ -2391,6 +4486,17 @@ class DouyinControl(Star):
         except Exception:
             return
         self._notify_decision(("text", ""))
+
+    # 本地补丁(noreply_bundle_20270102)：打包版自带 no_reply，无需另装同名插件。
+    @filter.llm_tool(name="no_reply")
+    async def tool_no_reply(self, event: AstrMessageEvent) -> None:
+        """选择本轮不回复，结束当前模型回复流程，不发送任何消息。
+
+        决定保持沉默时仅调用本工具，不要先输出文字、解释原因或输出占位内容，
+        也不要同时调用其他工具。需要正常回复时不要调用本工具。
+        本工具无需参数，不会永久静音，也不会影响后续消息。
+        """
+        event.clear_result()
 
     # 本地补丁(noreply_20261129)：她调 no_reply 就是「这条不转」，
     # 立刻结束等待，不再白等满 browse_material_timeout。
